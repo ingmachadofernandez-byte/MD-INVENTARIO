@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.DS_Store
+*.db
+*.db-wal
+*.db-shm
+data/evidencias/*.jpg
+data/evidencias/*.jpeg
+data/evidencias/*.png
+.streamlit/secrets.toml
+*.bak

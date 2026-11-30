@@ -1,0 +1,7 @@
+streamlit>=1.38.0
+pandas>=2.2.0
+pillow>=10.0.0
+pyzbar>=0.1.9
+gspread>=6.0.0
+google-auth>=2.0.0
+openpyxl
