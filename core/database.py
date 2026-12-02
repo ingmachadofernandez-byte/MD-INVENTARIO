@@ -4,7 +4,7 @@ import os
 import sqlite3
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Optional, List, Dict, Any, Tuple
 import pandas as pd
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -300,6 +300,45 @@ def init_db() -> None:
         (ahora,),
     )
 
+    for col_name, col_type in [
+        ("hora_salida_ruta", "TEXT"),
+        ("hora_entrega", "TEXT"),
+        ("tiempo_entrega_min", "INTEGER"),
+        ("novedad_tipo", "TEXT"),
+        ("novedad_detalle", "TEXT"),
+        ("novedad_fecha", "TEXT"),
+    ]:
+        try:
+            cursor.execute(f"ALTER TABLE pedidos ADD COLUMN {col_name} {col_type}")
+        except Exception:
+            pass
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS novedades_ruta (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            numero_factura TEXT NOT NULL,
+            cliente TEXT NOT NULL,
+            direccion TEXT,
+            telefono TEXT,
+            domiciliario TEXT NOT NULL,
+            jornada TEXT DEFAULT 'AM',
+            tipo_novedad TEXT NOT NULL,
+            detalle TEXT,
+            minutos_transcurridos INTEGER,
+            fecha_hora TEXT NOT NULL,
+            fecha_dia TEXT NOT NULL
+        )
+    """)
+
+    for nom in ("Fernando", "Jannier", "Domiciliario 3"):
+        try:
+            cursor.execute(
+                "INSERT OR IGNORE INTO domiciliarios (nombre, telefono, vehiculo, activo) VALUES (?, '', 'Moto', 1)",
+                (nom,),
+            )
+        except Exception:
+            pass
+
     conn.commit()
 
     # Cargar inventario real desde el consolidado si el catálogo está limpio
@@ -407,3 +446,725 @@ def cargar_inventario_real(conn: sqlite3.Connection) -> None:
 
     conn.commit()
     print(f"[Nextura DB] Base real cargada exitosamente: {len(prod_mapping)} productos y existencias consolidadas.")
+
+
+# ==============================================================================
+# FUNCIONES MODULARES PARA RUTA DOMICILIARIOS
+# ==============================================================================
+DOMICILIARIOS_BASE = ("Fernando", "Jannier", "Domiciliario 3")
+DOMICILIARIOS_FICTICIOS = ("Carlos Moto 1", "Juan Moto 2", "Andrea Furgón 1", "Pedro Moto 3")
+
+
+def contar_pedidos_locales() -> int:
+    """Retorna la cantidad total de pedidos registrados en SQLite local."""
+    conn = get_connection()
+    try:
+        return int(conn.execute("SELECT COUNT(*) FROM pedidos").fetchone()[0])
+    finally:
+        conn.close()
+
+
+def obtener_domiciliarios_ruta() -> List[str]:
+    """
+    Garantiza que existan al menos Fernando, Jannier y Domiciliario 3 en `domiciliarios`
+    y retorna la lista de domiciliarios activos reales sin nombres ficticios.
+    """
+    conn = get_connection()
+    try:
+        cur = conn.cursor()
+        for nom in DOMICILIARIOS_BASE:
+            cur.execute(
+                "INSERT OR IGNORE INTO domiciliarios (nombre, telefono, vehiculo, activo) VALUES (?, '', 'Moto', 1)",
+                (nom,),
+            )
+        conn.commit()
+
+        placeholders = ",".join("?" for _ in DOMICILIARIOS_FICTICIOS)
+        rows = cur.execute(
+            f"""SELECT DISTINCT nombre FROM domiciliarios
+                WHERE activo = 1 AND nombre NOT IN ({placeholders})
+                UNION
+                SELECT DISTINCT domiciliario FROM pedidos
+                WHERE domiciliario IS NOT NULL AND domiciliario != ''
+                  AND domiciliario NOT IN ({placeholders})
+                ORDER BY 1 ASC""",
+            DOMICILIARIOS_FICTICIOS + DOMICILIARIOS_FICTICIOS,
+        ).fetchall()
+        return [r[0] for r in rows if r[0]]
+    finally:
+        conn.close()
+
+
+def obtener_pedidos_ruta(domiciliario: str, jornada: str, fecha_dia: str) -> pd.DataFrame:
+    """Consulta los pedidos asignados al domiciliario activo en la fecha y jornada dadas."""
+    conn = get_connection()
+    try:
+        query = """
+        SELECT
+            numero_factura,
+            cliente,
+            COALESCE(direccion, '') AS direccion,
+            COALESCE(telefono, '') AS telefono,
+            estado,
+            COALESCE(oleada, 'Despacho 1') AS despacho,
+            COALESCE(domiciliario, '') AS domiciliario,
+            COALESCE(jornada, 'AM') AS jornada,
+            fecha_creacion,
+            COALESCE(fecha_entrega, '') AS fecha_entrega,
+            COALESCE(hora_entrega, '') AS hora_entrega,
+            total_unidades,
+            valor_total,
+            COALESCE(metodo_pago, 'EFECTIVO') AS metodo_pago,
+            COALESCE(motivo_devolucion, '') AS motivo_devolucion,
+            COALESCE(novedad_tipo, '') AS novedad_tipo,
+            COALESCE(novedad_detalle, '') AS novedad_detalle
+        FROM pedidos
+        WHERE domiciliario = ?
+          AND UPPER(COALESCE(jornada, 'AM')) = UPPER(?)
+          AND date(fecha_creacion) = date(?)
+        ORDER BY
+            CASE estado
+                WHEN 'EN_RUTA' THEN 1
+                WHEN 'VERIFICADO' THEN 2
+                WHEN 'PICKED' THEN 3
+                WHEN 'EN_PICKING' THEN 4
+                WHEN 'FACTURADO' THEN 5
+                WHEN 'ENTREGADO' THEN 6
+                WHEN 'DEVUELTO' THEN 7
+                ELSE 8
+            END,
+            fecha_creacion ASC
+        """
+        return pd.read_sql_query(query, conn, params=(domiciliario, jornada, fecha_dia))
+    finally:
+        conn.close()
+
+
+def marcar_pedido_entregado_ruta(numero_factura: str, usuario_entrega: str = "") -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+    """Marca un pedido como ENTREGADO registrando fecha/hora real de entrega."""
+    conn = get_connection()
+    try:
+        cur = conn.cursor()
+        ped = cur.execute(
+            "SELECT * FROM pedidos WHERE numero_factura = ?",
+            (numero_factura,),
+        ).fetchone()
+        if not ped:
+            return False, f"Factura {numero_factura} no encontrada.", None
+
+        ahora_dt = datetime.now()
+        ahora_str = ahora_dt.strftime("%Y-%m-%d %H:%M:%S")
+        hora_str = ahora_dt.strftime("%H:%M:%S")
+
+        minutos = None
+        ref_str = ped["hora_salida_ruta"] or ped["fecha_creacion"]
+        if ref_str:
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+                try:
+                    dt_ref = datetime.strptime(str(ref_str)[:19], fmt)
+                    minutos = max(0, int((ahora_dt - dt_ref).total_seconds() // 60))
+                    break
+                except Exception:
+                    pass
+
+        cur.execute(
+            """UPDATE pedidos
+               SET estado = 'ENTREGADO',
+                   fecha_entrega = ?,
+                   hora_entrega = ?,
+                   tiempo_entrega_min = COALESCE(?, tiempo_entrega_min)
+               WHERE numero_factura = ?""",
+            (ahora_str, hora_str, minutos, numero_factura),
+        )
+        cur.execute(
+            """INSERT INTO movimientos (fecha_hora, usuario, tipo_movimiento, sku, ubicacion, lote, cantidad, detalle)
+               VALUES (?, ?, 'ENTREGA_RUTA', ?, ?, 'RUTA', ?, ?)""",
+            (
+                ahora_str,
+                usuario_entrega or (ped["domiciliario"] or "Domiciliario"),
+                f"FAC:{numero_factura}",
+                ped["domiciliario"] or "RUTA",
+                int(ped["total_unidades"] or 0),
+                f"Entrega confirmada en ruta - {ped['cliente']}",
+            ),
+        )
+        conn.commit()
+        updated = cur.execute("SELECT * FROM pedidos WHERE numero_factura = ?", (numero_factura,)).fetchone()
+        return True, f"Factura {numero_factura} marcada como ENTREGADA.", dict(updated) if updated else dict(ped)
+    except Exception as e:
+        conn.rollback()
+        return False, f"Error registrando entrega: {str(e)}", None
+    finally:
+        conn.close()
+
+
+def registrar_devolucion_ruta(
+    numero_factura: str,
+    domiciliario: str,
+    motivo: str,
+    observacion: str = "",
+) -> Tuple[bool, str, List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """
+    Actualiza el pedido a estado DEVUELTO y registra los ítems en la tabla `devoluciones`
+    con estado EN_REVISION para posterior dictamen en estación de cierre.
+    """
+    obs_clean = (observacion or "").strip()
+    motivo_completo = f"{motivo}: {obs_clean}" if obs_clean else motivo
+
+    conn = get_connection()
+    try:
+        cur = conn.cursor()
+        ped = cur.execute(
+            "SELECT * FROM pedidos WHERE numero_factura = ?",
+            (numero_factura,),
+        ).fetchone()
+        if not ped:
+            return False, f"Factura {numero_factura} no encontrada.", [], None
+
+        ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        cur.execute(
+            """UPDATE pedidos
+               SET estado = 'DEVUELTO',
+                   motivo_devolucion = ?,
+                   fecha_entrega = ?
+               WHERE numero_factura = ?""",
+            (motivo_completo, ahora, numero_factura),
+        )
+
+        items_ped = cur.execute(
+            """SELECT sku, lote_recogido, lote_sugerido, cantidad_solicitada
+               FROM pedido_items WHERE numero_factura = ?""",
+            (numero_factura,),
+        ).fetchall()
+
+        registros_dev: List[Dict[str, Any]] = []
+        if items_ped:
+            for it in items_ped:
+                lote_dev = it["lote_recogido"] or it["lote_sugerido"] or "LOT-DEV"
+                cant_dev = int(it["cantidad_solicitada"] or 1)
+                cur.execute(
+                    """INSERT INTO devoluciones
+                       (numero_factura, sku, lote, cantidad, motivo, domiciliario, estado, fecha_devolucion)
+                       VALUES (?, ?, ?, ?, ?, ?, 'EN_REVISION', ?)""",
+                    (numero_factura, it["sku"], lote_dev, cant_dev, motivo_completo, domiciliario, ahora),
+                )
+                registros_dev.append({
+                    "numero_factura": numero_factura,
+                    "sku": it["sku"],
+                    "lote": lote_dev,
+                    "cantidad": cant_dev,
+                    "motivo": motivo_completo,
+                    "domiciliario": domiciliario,
+                    "estado": "EN_REVISION",
+                })
+        else:
+            cant_total = max(1, int(ped["total_unidades"] or 1))
+            cur.execute(
+                """INSERT INTO devoluciones
+                   (numero_factura, sku, lote, cantidad, motivo, domiciliario, estado, fecha_devolucion)
+                   VALUES (?, 'GENERAL', 'SIN-LOTE', ?, ?, ?, 'EN_REVISION', ?)""",
+                (numero_factura, cant_total, motivo_completo, domiciliario, ahora),
+            )
+            registros_dev.append({
+                "numero_factura": numero_factura,
+                "sku": "GENERAL",
+                "lote": "SIN-LOTE",
+                "cantidad": cant_total,
+                "motivo": motivo_completo,
+                "domiciliario": domiciliario,
+                "estado": "EN_REVISION",
+            })
+
+        conn.commit()
+        updated = cur.execute("SELECT * FROM pedidos WHERE numero_factura = ?", (numero_factura,)).fetchone()
+        return (
+            True,
+            f"Factura {numero_factura} marcada como DEVUELTA ({motivo_completo}) y enviada a Revisión de Devoluciones.",
+            registros_dev,
+            dict(updated) if updated else dict(ped),
+        )
+    except Exception as e:
+        conn.rollback()
+        return False, f"Error registrando devolución: {str(e)}", [], None
+    finally:
+        conn.close()
+
+
+def registrar_novedad_ruta_db(
+    numero_factura: str,
+    cliente: str,
+    direccion: str,
+    telefono: str,
+    domiciliario: str,
+    jornada: str,
+    tipo_novedad: str,
+    detalle: str,
+    minutos_transcurridos: int,
+    fecha_hora: str,
+    fecha_dia: str,
+) -> Tuple[bool, str]:
+    """Inserta una novedad en ruta en SQLite y actualiza la referencia en `pedidos`."""
+    conn = get_connection()
+    try:
+        conn.execute(
+            """INSERT INTO novedades_ruta (
+                   numero_factura, cliente, direccion, telefono, domiciliario,
+                   jornada, tipo_novedad, detalle, minutos_transcurridos, fecha_hora, fecha_dia
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                numero_factura,
+                cliente,
+                direccion,
+                telefono,
+                domiciliario,
+                jornada,
+                tipo_novedad,
+                detalle,
+                minutos_transcurridos,
+                fecha_hora,
+                fecha_dia,
+            ),
+        )
+        if numero_factura and numero_factura != "SIN-FACTURA":
+            conn.execute(
+                """UPDATE pedidos
+                   SET novedad_tipo = ?, novedad_detalle = ?, novedad_fecha = ?
+                   WHERE numero_factura = ?""",
+                (tipo_novedad, detalle, fecha_hora, numero_factura),
+            )
+        conn.commit()
+        return True, f"Novedad registrada para {numero_factura} ({tipo_novedad})."
+    except Exception as e:
+        conn.rollback()
+        return False, f"Error guardando novedad: {str(e)}"
+    finally:
+        conn.close()
+
+
+def guardar_liquidacion_turno_ruta(
+    fecha_dia: str,
+    jornada: str,
+    domiciliario: str,
+    usuario_cierre: str,
+    total_pedidos: int,
+    pedidos_entregados: int,
+    pedidos_devueltos: int,
+    efectivo_recaudado: float,
+    transferencias_recaudadas: float,
+    otros_recaudados: float,
+    observaciones: str = "",
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """Registra la liquidación y cierre de turno del domiciliario en `liquidaciones_caja`."""
+    total_recaudado = float(efectivo_recaudado) + float(transferencias_recaudadas) + float(otros_recaudados)
+    total_esperado = total_recaudado
+    diferencia = total_recaudado - total_esperado
+    pendientes = max(0, int(total_pedidos) - int(pedidos_entregados) - int(pedidos_devueltos))
+    cuadre_ok = 1 if (pendientes == 0 and abs(diferencia) < 0.01) else 0
+    ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    conn = get_connection()
+    try:
+        conn.execute(
+            """INSERT INTO liquidaciones_caja
+               (fecha, jornada, domiciliario, usuario_cierre, total_pedidos,
+                pedidos_entregados, pedidos_devueltos, efectivo_declarado,
+                transferencias_declaradas, recibos_caja_declarados, total_recaudado,
+                total_esperado, diferencia, cuadre_ok, fecha_hora, observaciones)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                fecha_dia,
+                jornada,
+                domiciliario,
+                usuario_cierre,
+                total_pedidos,
+                pedidos_entregados,
+                pedidos_devueltos,
+                float(efectivo_recaudado),
+                float(transferencias_recaudadas),
+                float(otros_recaudados),
+                total_recaudado,
+                total_esperado,
+                diferencia,
+                cuadre_ok,
+                ahora,
+                (observaciones or "").strip(),
+            ),
+        )
+        conn.commit()
+        return True, f"✅ Liquidación y cierre de turno guardados para {domiciliario} ({jornada} · {fecha_dia}).", {
+            "total_recaudado": total_recaudado,
+            "total_esperado": total_esperado,
+            "diferencia": diferencia,
+            "cuadre_ok": cuadre_ok,
+            "fecha_hora": ahora,
+        }
+    except Exception as e:
+        conn.rollback()
+        return False, f"Error al guardar liquidación de turno: {str(e)}", {}
+    finally:
+        conn.close()
+
+
+
+# ==============================================================================
+# FUNCIONES MODULARES PARA RUTA DOMICILIARIOS
+# ==============================================================================
+DOMICILIARIOS_BASE = ("Fernando", "Jannier", "Domiciliario 3")
+DOMICILIARIOS_FICTICIOS = ("Carlos Moto 1", "Juan Moto 2", "Andrea Furgón 1", "Pedro Moto 3")
+
+
+def contar_pedidos_locales() -> int:
+    """Retorna la cantidad total de pedidos registrados en SQLite local."""
+    conn = get_connection()
+    try:
+        return int(conn.execute("SELECT COUNT(*) FROM pedidos").fetchone()[0])
+    finally:
+        conn.close()
+
+
+def obtener_domiciliarios_ruta() -> List[str]:
+    """
+    Garantiza que existan al menos Fernando, Jannier y Domiciliario 3 en `domiciliarios`
+    y retorna la lista de domiciliarios activos reales sin nombres ficticios.
+    """
+    conn = get_connection()
+    try:
+        cur = conn.cursor()
+        for nom in DOMICILIARIOS_BASE:
+            cur.execute(
+                "INSERT OR IGNORE INTO domiciliarios (nombre, telefono, vehiculo, activo) VALUES (?, '', 'Moto', 1)",
+                (nom,),
+            )
+        conn.commit()
+
+        placeholders = ",".join("?" for _ in DOMICILIARIOS_FICTICIOS)
+        rows = cur.execute(
+            f"""SELECT DISTINCT nombre FROM domiciliarios
+                WHERE activo = 1 AND nombre NOT IN ({placeholders})
+                UNION
+                SELECT DISTINCT domiciliario FROM pedidos
+                WHERE domiciliario IS NOT NULL AND domiciliario != ''
+                  AND domiciliario NOT IN ({placeholders})
+                ORDER BY 1 ASC""",
+            DOMICILIARIOS_FICTICIOS + DOMICILIARIOS_FICTICIOS,
+        ).fetchall()
+        return [r[0] for r in rows if r[0]]
+    finally:
+        conn.close()
+
+
+def obtener_pedidos_ruta(domiciliario: str, jornada: str, fecha_dia: str) -> pd.DataFrame:
+    """Consulta los pedidos asignados al domiciliario activo en la fecha y jornada dadas."""
+    conn = get_connection()
+    try:
+        query = """
+        SELECT
+            numero_factura,
+            cliente,
+            COALESCE(direccion, '') AS direccion,
+            COALESCE(telefono, '') AS telefono,
+            estado,
+            COALESCE(oleada, 'Despacho 1') AS despacho,
+            COALESCE(domiciliario, '') AS domiciliario,
+            COALESCE(jornada, 'AM') AS jornada,
+            fecha_creacion,
+            COALESCE(fecha_entrega, '') AS fecha_entrega,
+            COALESCE(hora_entrega, '') AS hora_entrega,
+            total_unidades,
+            valor_total,
+            COALESCE(metodo_pago, 'EFECTIVO') AS metodo_pago,
+            COALESCE(motivo_devolucion, '') AS motivo_devolucion,
+            COALESCE(novedad_tipo, '') AS novedad_tipo,
+            COALESCE(novedad_detalle, '') AS novedad_detalle
+        FROM pedidos
+        WHERE domiciliario = ?
+          AND UPPER(COALESCE(jornada, 'AM')) = UPPER(?)
+          AND date(fecha_creacion) = date(?)
+        ORDER BY
+            CASE estado
+                WHEN 'EN_RUTA' THEN 1
+                WHEN 'VERIFICADO' THEN 2
+                WHEN 'PICKED' THEN 3
+                WHEN 'EN_PICKING' THEN 4
+                WHEN 'FACTURADO' THEN 5
+                WHEN 'ENTREGADO' THEN 6
+                WHEN 'DEVUELTO' THEN 7
+                ELSE 8
+            END,
+            fecha_creacion ASC
+        """
+        return pd.read_sql_query(query, conn, params=(domiciliario, jornada, fecha_dia))
+    finally:
+        conn.close()
+
+
+def marcar_pedido_entregado_ruta(numero_factura: str, usuario_entrega: str = "") -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+    """Marca un pedido como ENTREGADO registrando fecha/hora real de entrega."""
+    conn = get_connection()
+    try:
+        cur = conn.cursor()
+        ped = cur.execute(
+            "SELECT * FROM pedidos WHERE numero_factura = ?",
+            (numero_factura,),
+        ).fetchone()
+        if not ped:
+            return False, f"Factura {numero_factura} no encontrada.", None
+
+        ahora_dt = datetime.now()
+        ahora_str = ahora_dt.strftime("%Y-%m-%d %H:%M:%S")
+        hora_str = ahora_dt.strftime("%H:%M:%S")
+
+        minutos = None
+        ref_str = ped["hora_salida_ruta"] or ped["fecha_creacion"]
+        if ref_str:
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+                try:
+                    dt_ref = datetime.strptime(str(ref_str)[:19], fmt)
+                    minutos = max(0, int((ahora_dt - dt_ref).total_seconds() // 60))
+                    break
+                except Exception:
+                    pass
+
+        cur.execute(
+            """UPDATE pedidos
+               SET estado = 'ENTREGADO',
+                   fecha_entrega = ?,
+                   hora_entrega = ?,
+                   tiempo_entrega_min = COALESCE(?, tiempo_entrega_min)
+               WHERE numero_factura = ?""",
+            (ahora_str, hora_str, minutos, numero_factura),
+        )
+        cur.execute(
+            """INSERT INTO movimientos (fecha_hora, usuario, tipo_movimiento, sku, ubicacion, lote, cantidad, detalle)
+               VALUES (?, ?, 'ENTREGA_RUTA', ?, ?, 'RUTA', ?, ?)""",
+            (
+                ahora_str,
+                usuario_entrega or (ped["domiciliario"] or "Domiciliario"),
+                f"FAC:{numero_factura}",
+                ped["domiciliario"] or "RUTA",
+                int(ped["total_unidades"] or 0),
+                f"Entrega confirmada en ruta - {ped['cliente']}",
+            ),
+        )
+        conn.commit()
+        updated = cur.execute("SELECT * FROM pedidos WHERE numero_factura = ?", (numero_factura,)).fetchone()
+        return True, f"Factura {numero_factura} marcada como ENTREGADA.", dict(updated) if updated else dict(ped)
+    except Exception as e:
+        conn.rollback()
+        return False, f"Error registrando entrega: {str(e)}", None
+    finally:
+        conn.close()
+
+
+def registrar_devolucion_ruta(
+    numero_factura: str,
+    domiciliario: str,
+    motivo: str,
+    observacion: str = "",
+) -> Tuple[bool, str, List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """
+    Actualiza el pedido a estado DEVUELTO y registra los ítems en la tabla `devoluciones`
+    con estado EN_REVISION para posterior dictamen en estación de cierre.
+    """
+    obs_clean = (observacion or "").strip()
+    motivo_completo = f"{motivo}: {obs_clean}" if obs_clean else motivo
+
+    conn = get_connection()
+    try:
+        cur = conn.cursor()
+        ped = cur.execute(
+            "SELECT * FROM pedidos WHERE numero_factura = ?",
+            (numero_factura,),
+        ).fetchone()
+        if not ped:
+            return False, f"Factura {numero_factura} no encontrada.", [], None
+
+        ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        cur.execute(
+            """UPDATE pedidos
+               SET estado = 'DEVUELTO',
+                   motivo_devolucion = ?,
+                   fecha_entrega = ?
+               WHERE numero_factura = ?""",
+            (motivo_completo, ahora, numero_factura),
+        )
+
+        items_ped = cur.execute(
+            """SELECT sku, lote_recogido, lote_sugerido, cantidad_solicitada
+               FROM pedido_items WHERE numero_factura = ?""",
+            (numero_factura,),
+        ).fetchall()
+
+        registros_dev: List[Dict[str, Any]] = []
+        if items_ped:
+            for it in items_ped:
+                lote_dev = it["lote_recogido"] or it["lote_sugerido"] or "LOT-DEV"
+                cant_dev = int(it["cantidad_solicitada"] or 1)
+                cur.execute(
+                    """INSERT INTO devoluciones
+                       (numero_factura, sku, lote, cantidad, motivo, domiciliario, estado, fecha_devolucion)
+                       VALUES (?, ?, ?, ?, ?, ?, 'EN_REVISION', ?)""",
+                    (numero_factura, it["sku"], lote_dev, cant_dev, motivo_completo, domiciliario, ahora),
+                )
+                registros_dev.append({
+                    "numero_factura": numero_factura,
+                    "sku": it["sku"],
+                    "lote": lote_dev,
+                    "cantidad": cant_dev,
+                    "motivo": motivo_completo,
+                    "domiciliario": domiciliario,
+                    "estado": "EN_REVISION",
+                })
+        else:
+            cant_total = max(1, int(ped["total_unidades"] or 1))
+            cur.execute(
+                """INSERT INTO devoluciones
+                   (numero_factura, sku, lote, cantidad, motivo, domiciliario, estado, fecha_devolucion)
+                   VALUES (?, 'GENERAL', 'SIN-LOTE', ?, ?, ?, 'EN_REVISION', ?)""",
+                (numero_factura, cant_total, motivo_completo, domiciliario, ahora),
+            )
+            registros_dev.append({
+                "numero_factura": numero_factura,
+                "sku": "GENERAL",
+                "lote": "SIN-LOTE",
+                "cantidad": cant_total,
+                "motivo": motivo_completo,
+                "domiciliario": domiciliario,
+                "estado": "EN_REVISION",
+            })
+
+        conn.commit()
+        updated = cur.execute("SELECT * FROM pedidos WHERE numero_factura = ?", (numero_factura,)).fetchone()
+        return (
+            True,
+            f"Factura {numero_factura} marcada como DEVUELTA ({motivo_completo}) y enviada a Revisión de Devoluciones.",
+            registros_dev,
+            dict(updated) if updated else dict(ped),
+        )
+    except Exception as e:
+        conn.rollback()
+        return False, f"Error registrando devolución: {str(e)}", [], None
+    finally:
+        conn.close()
+
+
+def registrar_novedad_ruta_db(
+    numero_factura: str,
+    cliente: str,
+    direccion: str,
+    telefono: str,
+    domiciliario: str,
+    jornada: str,
+    tipo_novedad: str,
+    detalle: str,
+    minutos_transcurridos: int,
+    fecha_hora: str,
+    fecha_dia: str,
+) -> Tuple[bool, str]:
+    """Inserta una novedad en ruta en SQLite y actualiza la referencia en `pedidos`."""
+    conn = get_connection()
+    try:
+        conn.execute(
+            """INSERT INTO novedades_ruta (
+                   numero_factura, cliente, direccion, telefono, domiciliario,
+                   jornada, tipo_novedad, detalle, minutos_transcurridos, fecha_hora, fecha_dia
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                numero_factura,
+                cliente,
+                direccion,
+                telefono,
+                domiciliario,
+                jornada,
+                tipo_novedad,
+                detalle,
+                minutos_transcurridos,
+                fecha_hora,
+                fecha_dia,
+            ),
+        )
+        if numero_factura and numero_factura != "SIN-FACTURA":
+            conn.execute(
+                """UPDATE pedidos
+                   SET novedad_tipo = ?, novedad_detalle = ?, novedad_fecha = ?
+                   WHERE numero_factura = ?""",
+                (tipo_novedad, detalle, fecha_hora, numero_factura),
+            )
+        conn.commit()
+        return True, f"Novedad registrada para {numero_factura} ({tipo_novedad})."
+    except Exception as e:
+        conn.rollback()
+        return False, f"Error guardando novedad: {str(e)}"
+    finally:
+        conn.close()
+
+
+def guardar_liquidacion_turno_ruta(
+    fecha_dia: str,
+    jornada: str,
+    domiciliario: str,
+    usuario_cierre: str,
+    total_pedidos: int,
+    pedidos_entregados: int,
+    pedidos_devueltos: int,
+    efectivo_recaudado: float,
+    transferencias_recaudadas: float,
+    otros_recaudados: float,
+    observaciones: str = "",
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """Registra la liquidación y cierre de turno del domiciliario en `liquidaciones_caja`."""
+    total_recaudado = float(efectivo_recaudado) + float(transferencias_recaudadas) + float(otros_recaudados)
+    total_esperado = total_recaudado
+    diferencia = total_recaudado - total_esperado
+    pendientes = max(0, int(total_pedidos) - int(pedidos_entregados) - int(pedidos_devueltos))
+    cuadre_ok = 1 if (pendientes == 0 and abs(diferencia) < 0.01) else 0
+    ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    conn = get_connection()
+    try:
+        conn.execute(
+            """INSERT INTO liquidaciones_caja
+               (fecha, jornada, domiciliario, usuario_cierre, total_pedidos,
+                pedidos_entregados, pedidos_devueltos, efectivo_declarado,
+                transferencias_declaradas, recibos_caja_declarados, total_recaudado,
+                total_esperado, diferencia, cuadre_ok, fecha_hora, observaciones)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                fecha_dia,
+                jornada,
+                domiciliario,
+                usuario_cierre,
+                total_pedidos,
+                pedidos_entregados,
+                pedidos_devueltos,
+                float(efectivo_recaudado),
+                float(transferencias_recaudadas),
+                float(otros_recaudados),
+                total_recaudado,
+                total_esperado,
+                diferencia,
+                cuadre_ok,
+                ahora,
+                (observaciones or "").strip(),
+            ),
+        )
+        conn.commit()
+        return True, f"✅ Liquidación y cierre de turno guardados para {domiciliario} ({jornada} · {fecha_dia}).", {
+            "total_recaudado": total_recaudado,
+            "total_esperado": total_esperado,
+            "diferencia": diferencia,
+            "cuadre_ok": cuadre_ok,
+            "fecha_hora": ahora,
+        }
+    except Exception as e:
+        conn.rollback()
+        return False, f"Error al guardar liquidación de turno: {str(e)}", {}
+    finally:
+        conn.close()
+from pathlib import Path as _Path
+if "DATA_DIR" not in globals():
+    DATA_DIR = _Path(__file__).resolve().parent.parent / "data"
+if "EVIDENCIAS_DIR" not in globals():
+    EVIDENCIAS_DIR = DATA_DIR / "evidencias"
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+EVIDENCIAS_DIR.mkdir(parents=True, exist_ok=True)

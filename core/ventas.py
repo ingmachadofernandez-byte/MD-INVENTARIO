@@ -190,6 +190,20 @@ def crear_factura_con_reserva(
             )
 
         conn.commit()
+        sincronizar_factura_a_sheets(
+            numero_factura=num_fac,
+            cliente=cliente_clean,
+            despacho=despacho_val,
+            domiciliario=domi_clean,
+            total_unidades=total_unidades,
+            valor_total=valor_total,
+            metodo_pago=metodo_pago,
+            estado="FACTURADO",
+            usuario=usuario,
+            direccion=dir_clean,
+            telefono=tel_clean,
+            jornada=jornada,
+        )
         ScanEngine.log_event(usuario, "FACTURACION", num_fac, "FACTURA", "OK", f"Factura creada +{total_unidades} UND reservadas")
         return True, f"✅ Factura {num_fac} creada exitosamente con reserva FEFO y asignada a {domi_clean} ({despacho_val})."
 
