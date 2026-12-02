@@ -1,4 +1,5 @@
 from __future__ import annotations
+from core.supervisor_dashboard import render_tablero_supervisor
 
 from pathlib import Path
 import streamlit as st
@@ -17,6 +18,7 @@ from core.estaciones import (
     render_estacion_3_verificacion,
     render_estacion_4_cierre,
     render_estacion_ruta,
+    render_estacion_supervisor,
 )
 
 
@@ -146,7 +148,17 @@ def _render_pantalla_login():
             "VERIFICACION_EMPAQUE",
             "RECEPCION_CIERRE",
             "RUTA_DOMICILIARIOS",
+        "SUPERVISION_GENERAL",
         ]
+        if "SUPERVISION_GENERAL" not in CREDENCIALES_ESTACIONES:
+            _b = CREDENCIALES_ESTACIONES.get("SUPERVISION") or CREDENCIALES_ESTACIONES.get("ADMIN") or {}
+            CREDENCIALES_ESTACIONES["SUPERVISION_GENERAL"] = {
+                "nombre": _b.get("nombre", "Supervisión General"),
+                "icono": _b.get("icono", "📊"),
+                "descripcion": _b.get("descripcion", "Resumen general de operación, ventas AM/PM, devoluciones e inventario"),
+                "usuario": _b.get("usuario", "admin"),
+                "password": _b.get("password", "admin123"),
+            }
         opciones_map = {
             f"{CREDENCIALES_ESTACIONES[k]['icono']} {CREDENCIALES_ESTACIONES[k]['nombre']}": k
             for k in estaciones_keys
@@ -250,6 +262,9 @@ def _render_encabezado_estacion():
 
     # Si es Administrador, permitir conmutador rápido de estación sin números
     if rol == "admin":
+        with st.expander("Tablero de Control del Supervisor", expanded=True):
+            render_tablero_supervisor()
+    if False:
         with st.container(border=True):
             col_adm1, col_adm2 = st.columns([3, 2], vertical_alignment="center")
             with col_adm1:
@@ -326,6 +341,8 @@ def main():
                 jornada=jornada_activa,
                 sonido_activo=sonido_activo,
             )
+        elif estacion_activa in ("SUPERVISION_GENERAL", "SUPERVISION") or "Supervisión" in str(estacion_activa):
+            render_estacion_supervisor(st.session_state.get("usuario", "admin"), st.session_state.get("jornada", "AM"), st.session_state.get("sonido_activo", True))
         else:
             st.error("Estación operativa no válida.")
 
@@ -337,3 +354,21 @@ from core.sheets_sync import restaurar_desde_sheets_si_vacio
 if "sheets_restaurado" not in st.session_state:
     restaurar_desde_sheets_si_vacio()
     st.session_state["sheets_restaurado"] = True
+
+
+if "CREDENCIALES_ESTACIONES" in globals() and isinstance(CREDENCIALES_ESTACIONES, dict):
+    if "SUPERVISION_GENERAL" not in CREDENCIALES_ESTACIONES:
+        _sup_base = (
+            CREDENCIALES_ESTACIONES.get("SUPERVISION")
+            or CREDENCIALES_ESTACIONES.get("ADMIN")
+            or {}
+        )
+        CREDENCIALES_ESTACIONES["SUPERVISION_GENERAL"] = {
+            "nombre": _sup_base.get("nombre", "Supervisión General"),
+            "icono": _sup_base.get("icono", "📊"),
+            "descripcion": _sup_base.get(
+                "descripcion",
+                "Resumen general de operación, ventas AM/PM, devoluciones e inventario",
+            ),
+            "usuario": _sup_base.get("usuario", "admin"),
+        }

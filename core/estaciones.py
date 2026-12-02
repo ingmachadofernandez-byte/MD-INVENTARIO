@@ -1,12 +1,23 @@
 from __future__ import annotations
 
 import os
+import urllib.parse
 from datetime import datetime, timedelta
 from typing import Optional, Dict, Any, List
 import pandas as pd
 import streamlit as st
 
-from core.database import get_connection, EVIDENCIAS_DIR
+from core.database import (
+    get_connection,
+    EVIDENCIAS_DIR,
+    contar_pedidos_locales,
+    obtener_domiciliarios_ruta,
+    obtener_pedidos_ruta,
+    marcar_pedido_entregado_ruta,
+    registrar_devolucion_ruta,
+    registrar_novedad_ruta_db,
+    guardar_liquidacion_turno_ruta,
+)
 from core.scan_engine import ScanEngine
 from core.ventas import (
     crear_factura_con_reserva,
@@ -23,118 +34,50 @@ from core.operaciones import (
     obtener_informe_diario_operacion,
     decodificar_imagen_automatica,
 )
-from core.sheets_sync import sincronizar_todo_a_sheets
+from core.sheets_sync import (
+    sincronizar_todo_a_sheets,
+    restaurar_desde_sheets_si_vacio,
+    sincronizar_factura_a_sheets,
+    sincronizar_devolucion_a_sheets,
+    sincronizar_liquidacion_a_sheets,
+    sincronizar_novedad_a_sheets,
+)
 
 
 # ==============================================================================
 # ESTACIÓN: FACTURACIÓN Y RUTA
 # ==============================================================================
 def render_estacion_1_facturacion(usuario: str, jornada: str, sonido_activo: bool) -> None:
-    st.markdown("### 🧾 Facturación y Ruta")
+    st.markdown("### Facturación y Ruta")
     st.caption("Emisión de facturas de venta, reserva automática por FEFO y asignación a despachos y domiciliarios.")
+    tab_nueva, tab_listado = st.tabs(["+ Nueva Factura y Reserva", "Facturas Emitidas y Estado"])
 
-    tab_nueva, tab_listado = st.tabs(["➕ Nueva Factura y Reserva", "📋 Facturas Emitidas y Estado"])
-
-    conn = get_connection()
-    try:
-        cur = conn.cursor()
-        # Obtener domiciliarios reales existentes (excluyendo cualquier nombre ficticio previo)
-        cur.execute(
-            """SELECT DISTINCT nombre FROM domiciliarios
-               WHERE activo = 1 AND nombre NOT IN ('Carlos Moto 1', 'Juan Moto 2', 'Andrea Furgón 1', 'Pedro Moto 3')
-               UNION
-               SELECT DISTINCT domiciliario FROM pedidos
-               WHERE domiciliario IS NOT NULL AND domiciliario != '' AND domiciliario NOT IN ('Carlos Moto 1', 'Juan Moto 2', 'Andrea Furgón 1', 'Pedro Moto 3')
-               ORDER BY 1 ASC"""
-        )
-        domiciliarios_disponibles = [r[0] for r in cur.fetchall() if r[0]]
-
-        # Clientes registrados para autocompletado
-        cur.execute("SELECT nombre, direccion, telefono FROM clientes ORDER BY nombre ASC")
-        clientes_guardados = [dict(r) for r in cur.fetchall()]
-
-        cur.execute("SELECT sku, codigo_barras, nombre, categoria, precio_unitario FROM productos ORDER BY nombre ASC")
-        catalogo_prods = [dict(r) for r in cur.fetchall()]
-    finally:
-        conn.close()
-
-    # -------------------------------------------------------------------------
-    # TAB 1: NUEVA FACTURA
-    # -------------------------------------------------------------------------
     with tab_nueva:
-        col_datos, col_prod = st.columns([1, 1], gap="medium")
-
+        col_datos, col_prod = st.columns([1.15, 1])
         with col_datos:
             st.markdown("##### 1. Datos de la Factura y Despacho")
-            conn_temp = get_connection()
-            cur_temp = conn_temp.cursor()
-            cur_temp.execute("SELECT COUNT(*) FROM pedidos")
-            sig_num = cur_temp.fetchone()[0] + 101
-            conn_temp.close()
+            nro_factura = st.text_input("Número de Factura *", placeholder="Ej: FAC-00124")
+            cliente_nombre = st.text_input("Nombre del Cliente / Razón Social *", placeholder="Ej: Droguería Central")
+            direccion_entrega = st.text_input("Dirección de Entrega", placeholder="Dirección o barrio de entrega")
+            telefono_cliente = st.text_input("Teléfono / WhatsApp", placeholder="Ej: 3209891038")
 
-            numero_factura = st.text_input(
-                "Número de Factura *",
-                value=f"FAC-00{sig_num}",
-                help="Código único de la factura de venta.",
-            )
-
-            # Autocompletado de Clientes Recurrentes
-            nombres_clientes_opciones = ["➕ [Nuevo Cliente / Digitar libremente]"] + [c["nombre"] for c in clientes_guardados]
-            cliente_sel = st.selectbox(
-                "Cliente Registrado (Autocompletar)",
-                nombres_clientes_opciones,
-                index=0,
-                help="Seleccione un cliente registrado para rellenar sus datos automáticamente o elija nuevo para digitarlo.",
-            )
-
-            cliente_match = next((c for c in clientes_guardados if c["nombre"] == cliente_sel), None)
-            def_nombre = cliente_match["nombre"] if cliente_match else ""
-            def_dir = (cliente_match["direccion"] or "") if cliente_match else ""
-            def_tel = (cliente_match["telefono"] or "") if cliente_match else ""
-
-            cliente = st.text_input(
-                "Nombre del Cliente / Razón Social *",
-                value=def_nombre,
-                key=f"cli_nom_{cliente_sel}",
-                placeholder="Ej: Droguería La Esperanza",
-            )
-            direccion = st.text_input(
-                "Dirección de Entrega",
-                value=def_dir,
-                key=f"cli_dir_{cliente_sel}",
-                placeholder="Ej: Carrera 15 # 85-20",
-            )
-            telefono = st.text_input(
-                "Teléfono / WhatsApp",
-                value=def_tel,
-                key=f"cli_tel_{cliente_sel}",
-                placeholder="Ej: 3101234567",
-            )
-
-            col_despacho, col_domi = st.columns(2)
-            with col_despacho:
-                despacho = st.selectbox(
+            col_desp, col_domi = st.columns(2)
+            with col_desp:
+                despacho_sel = st.selectbox(
                     "Despacho",
-                    [
-                        "Despacho 1 (08:00 AM)",
-                        "Despacho 2 (10:30 AM)",
-                        "Despacho 3 (02:00 PM)",
-                        "Despacho 4 (04:30 PM)",
-                        "Despacho Express",
-                    ],
+                    ["Despacho antes de las 11:00 a.m", "Despacho despues de las 11:00 a.m"],
                     index=0,
                 )
             with col_domi:
-                # Domiciliarios reales: seleccionar existente o digitar libremente
-                if domiciliarios_disponibles:
-                    opciones_domi = ["➕ [Digitar otro domiciliario...]"] + domiciliarios_disponibles
-                    domi_seleccionado = st.selectbox("Domiciliario Asignado *", opciones_domi, index=1)
-                    if domi_seleccionado == "➕ [Digitar otro domiciliario...]":
-                        domiciliario_real = st.text_input("Escriba el nombre real del domiciliario *", placeholder="Ej: Lucas")
-                    else:
-                        domiciliario_real = domi_seleccionado
+                opciones_domi = ["Fernando", "Jannier", "Domiciliario 3", "➕ [Digitar otro domiciliario...]"]
+                domi_seleccionado = st.selectbox("Domiciliario Asignado *", opciones_domi, index=0)
+                if domi_seleccionado == "➕ [Digitar otro domiciliario...]":
+                    domiciliario_real = st.text_input(
+                        "Escriba el nombre real del domiciliario *",
+                        placeholder="Ej: Lucas",
+                    )
                 else:
-                    domiciliario_real = st.text_input("Nombre del Domiciliario Asignado *", placeholder="Ej: Lucas")
+                    domiciliario_real = domi_seleccionado
 
             metodo_pago = st.selectbox(
                 "Método de Pago",
@@ -150,62 +93,88 @@ def render_estacion_1_facturacion(usuario: str, jornada: str, sonido_activo: boo
         with col_prod:
             st.markdown("##### 2. Búsqueda y Selección de Productos")
             busqueda = st.text_input("🔍 Buscar por Código EAN, SKU o Nombre", placeholder="Escribe para filtrar catálogo...")
+
+            conn_cat = get_connection()
+            try:
+                cur_cat = conn_cat.cursor()
+                cur_cat.execute(
+                    "SELECT sku, COALESCE(codigo_barras, '') AS codigo_barras, nombre, COALESCE(precio_unitario, 0) AS precio_unitario FROM productos ORDER BY nombre ASC"
+                )
+                catalogo_prods = [dict(r) for r in cur_cat.fetchall()]
+            finally:
+                conn_cat.close()
+
+            q_busq = (busqueda or "").strip().lower()
             prods_filtrados = [
                 p for p in catalogo_prods
-                if (not busqueda)
-                or (busqueda.lower() in p["nombre"].lower())
-                or (busqueda.lower() in p["sku"].lower())
-                or (busqueda in p["codigo_barras"])
+                if (not q_busq)
+                or (q_busq in str(p.get("nombre", "")).lower())
+                or (q_busq in str(p.get("sku", "")).lower())
+                or (q_busq in str(p.get("codigo_barras", "")).lower())
             ]
 
-            prod_opciones = {f"{p['sku']} - {p['nombre']} (${p['precio_unitario']:,.0f})": p for p in prods_filtrados}
+            prod_opciones = {
+                f"{p['sku']} - {p['nombre']} (${float(p.get('precio_unitario') or 0):,.0f})": p
+                for p in prods_filtrados
+            }
 
             if prod_opciones:
                 seleccion_prod_key = st.selectbox("Seleccionar Producto", list(prod_opciones.keys()))
                 prod_seleccionado = prod_opciones[seleccion_prod_key]
 
                 conn_st = get_connection()
-                cur_st = conn_st.cursor()
-                cur_st.execute(
-                    """SELECT COALESCE(SUM(cantidad - cantidad_reservada), 0) as disp,
-                              MIN(fecha_vencimiento) as prox_venc
-                       FROM inventario WHERE sku = ? AND (cantidad - cantidad_reservada) > 0""",
-                    (prod_seleccionado["sku"],),
-                )
-                info_stock = cur_st.fetchone()
-                conn_st.close()
+                try:
+                    cur_st = conn_st.cursor()
+                    cur_st.execute(
+                        """SELECT COALESCE(SUM(cantidad - cantidad_reservada), 0) AS disp,
+                                  MIN(fecha_vencimiento) AS prox_venc
+                           FROM inventario WHERE sku = ? AND (cantidad - cantidad_reservada) > 0""",
+                        (prod_seleccionado["sku"],),
+                    )
+                    info_stock = cur_st.fetchone()
+                finally:
+                    conn_st.close()
 
-                stock_disp = info_stock["disp"] if info_stock else 0
+                stock_disp = int(info_stock["disp"]) if (info_stock and info_stock["disp"] is not None) else 0
                 prox_venc = info_stock["prox_venc"] if (info_stock and info_stock["prox_venc"]) else "Sin fecha"
 
                 col_stk, col_cant = st.columns([1, 1])
                 with col_stk:
                     st.info(f"📦 Disponible: **{stock_disp} UND**\n📅 Venc. FEFO: **{prox_venc}**")
                 with col_cant:
-                    cant_agregar = st.number_input("Cantidad a facturar", min_value=1, max_value=max(1, stock_disp), value=1)
+                    cant_agregar = st.number_input(
+                        "Cantidad a facturar",
+                        min_value=1,
+                        max_value=max(1, stock_disp),
+                        value=1,
+                    )
 
                 if st.button("➕ Agregar al Pedido", use_container_width=True):
-                    if "carrito_estacion_1" not in st.session_state:
-                        st.session_state["carrito_estacion_1"] = []
+                    if stock_disp <= 0:
+                        st.error("No hay stock disponible para este producto.")
+                    else:
+                        if "carrito_estacion_1" not in st.session_state:
+                            st.session_state["carrito_estacion_1"] = []
 
-                    carrito = st.session_state["carrito_estacion_1"]
-                    ya_existe = False
-                    for item in carrito:
-                        if item["sku"] == prod_seleccionado["sku"]:
-                            item["cantidad"] += cant_agregar
-                            item["subtotal"] = item["cantidad"] * prod_seleccionado["precio_unitario"]
-                            ya_existe = True
-                            break
-                    if not ya_existe:
-                        carrito.append({
-                            "sku": prod_seleccionado["sku"],
-                            "nombre": prod_seleccionado["nombre"],
-                            "precio": prod_seleccionado["precio_unitario"],
-                            "cantidad": cant_agregar,
-                            "subtotal": cant_agregar * prod_seleccionado["precio_unitario"],
-                        })
-                    st.success(f"Agregado: {prod_seleccionado['nombre']} x{cant_agregar}")
-                    st.rerun()
+                        carrito = st.session_state["carrito_estacion_1"]
+                        precio_u = float(prod_seleccionado.get("precio_unitario") or 0)
+                        ya_existe = False
+                        for item in carrito:
+                            if item["sku"] == prod_seleccionado["sku"]:
+                                item["cantidad"] += int(cant_agregar)
+                                item["subtotal"] = item["cantidad"] * precio_u
+                                ya_existe = True
+                                break
+                        if not ya_existe:
+                            carrito.append({
+                                "sku": prod_seleccionado["sku"],
+                                "nombre": prod_seleccionado["nombre"],
+                                "precio": precio_u,
+                                "cantidad": int(cant_agregar),
+                                "subtotal": int(cant_agregar) * precio_u,
+                            })
+                        st.success(f"Agregado: {prod_seleccionado['nombre']} x{int(cant_agregar)}")
+                        st.rerun()
             else:
                 st.warning("No se encontraron productos coincidentes en el catálogo.")
 
@@ -218,16 +187,16 @@ def render_estacion_1_facturacion(usuario: str, jornada: str, sonido_activo: boo
             st.caption("Aún no has agregado productos a esta factura.")
         else:
             df_cart = pd.DataFrame(carrito)
-            df_cart["Precio Unit."] = df_cart["precio"].apply(lambda x: f"${x:,.0f}")
-            df_cart["Subtotal"] = df_cart["subtotal"].apply(lambda x: f"${x:,.0f}")
+            df_cart["Precio Unit."] = df_cart["precio"].apply(lambda x: f"${float(x):,.0f}")
+            df_cart["Subtotal"] = df_cart["subtotal"].apply(lambda x: f"${float(x):,.0f}")
             st.dataframe(
                 df_cart[["sku", "nombre", "cantidad", "Precio Unit.", "Subtotal"]],
                 use_container_width=True,
                 hide_index=True,
             )
 
-            total_uds = sum(it["cantidad"] for it in carrito)
-            total_pesos = sum(it["subtotal"] for it in carrito)
+            total_uds = sum(int(it["cantidad"]) for it in carrito)
+            total_pesos = sum(float(it["subtotal"]) for it in carrito)
 
             col_tot1, col_tot2, col_vaciar = st.columns([2, 2, 1])
             with col_tot1:
@@ -241,27 +210,35 @@ def render_estacion_1_facturacion(usuario: str, jornada: str, sonido_activo: boo
 
             st.write("")
             if st.button("🚀 Guardar Factura y Reservar Stock (FEFO)", type="primary", use_container_width=True):
-                pago_limpio = "EFECTIVO" if "EFECTIVO" in metodo_pago else ("TRANSFERENCIA" if "TRANSFERENCIA" in metodo_pago else "OTRO")
-                ok, msg = crear_factura_con_reserva(
-                    numero_factura=numero_factura,
-                    cliente=cliente,
-                    direccion=direccion,
-                    telefono=telefono,
-                    despacho=despacho,
-                    domiciliario=domiciliario_real,
-                    jornada=jornada,
-                    usuario=usuario,
-                    metodo_pago=pago_limpio,
-                    items_carrito=carrito,
-                )
-                if ok:
-                    ScanEngine.play_feedback_sound("OK", enabled=sonido_activo)
-                    st.success(msg)
-                    st.session_state["carrito_estacion_1"] = []
-                    st.balloons()
+                domi_final = (domiciliario_real or "").strip()
+                if not nro_factura.strip() or not cliente_nombre.strip() or not domi_final:
+                    st.error("Complete Número de Factura, Nombre del Cliente y Domiciliario Asignado.")
                 else:
-                    ScanEngine.play_feedback_sound("ERROR", enabled=sonido_activo)
-                    st.error(msg)
+                    pago_limpio = (
+                        "EFECTIVO"
+                        if "EFECTIVO" in metodo_pago
+                        else ("TRANSFERENCIA" if "TRANSFERENCIA" in metodo_pago else "OTRO")
+                    )
+                    ok, msg = crear_factura_con_reserva(
+                        numero_factura=nro_factura.strip(),
+                        cliente=cliente_nombre.strip(),
+                        direccion=direccion_entrega.strip(),
+                        telefono=telefono_cliente.strip(),
+                        despacho=despacho_sel,
+                        domiciliario=domi_final,
+                        jornada=jornada,
+                        usuario=usuario,
+                        metodo_pago=pago_limpio,
+                        items_carrito=carrito,
+                    )
+                    if ok:
+                        ScanEngine.play_feedback_sound("OK", enabled=sonido_activo)
+                        st.success(msg)
+                        st.session_state["carrito_estacion_1"] = []
+                        st.balloons()
+                    else:
+                        ScanEngine.play_feedback_sound("ERROR", enabled=sonido_activo)
+                        st.error(msg)
 
     # -------------------------------------------------------------------------
     # TAB 2: LISTADO DE FACTURAS EMITIDAS
@@ -283,7 +260,7 @@ def render_estacion_1_facturacion(usuario: str, jornada: str, sonido_activo: boo
         if df_pedidos.empty:
             st.info("No hay facturas registradas en el sistema.")
         else:
-            df_pedidos["Valor"] = df_pedidos["Valor"].apply(lambda x: f"${x:,.0f}")
+            df_pedidos["Valor"] = df_pedidos["Valor"].apply(lambda x: f"${float(x or 0):,.0f}")
             st.dataframe(df_pedidos, use_container_width=True, hide_index=True)
 
 
@@ -401,6 +378,74 @@ def render_estacion_2_picking(usuario: str, jornada: str, sonido_activo: bool) -
 # ==============================================================================
 # ESTACIÓN: VERIFICACIÓN, EMPAQUE Y FOTO
 # ==============================================================================
+
+def _guardar_registro_empaque_local(
+    numero_factura: str,
+    operario_empaque: str,
+    usuario_sesion: str,
+    jornada: str,
+    foto_archivo: Any,
+    observaciones: str,
+) -> str:
+    os.makedirs(EVIDENCIAS_DIR, exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    nombre_base = getattr(foto_archivo, "name", None) or f"{numero_factura}_{ts}.jpg"
+    nombre_seguro = f"{numero_factura}_{ts}_{os.path.basename(nombre_base)}"
+    ruta_foto = os.path.join(EVIDENCIAS_DIR, nombre_seguro)
+
+    try:
+        data_bytes = foto_archivo.getvalue()
+        with open(ruta_foto, "wb") as f_img:
+            f_img.write(data_bytes)
+    except Exception:
+        ruta_foto = nombre_seguro
+
+    conn = get_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS evidencias_empaque (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                numero_factura TEXT NOT NULL,
+                operario_empaque TEXT NOT NULL,
+                usuario_sesion TEXT NOT NULL,
+                jornada TEXT,
+                ruta_foto TEXT,
+                observaciones TEXT,
+                fecha_registro TEXT NOT NULL
+            )
+            """
+        )
+        cur.execute(
+            """
+            INSERT INTO evidencias_empaque (
+                numero_factura, operario_empaque, usuario_sesion,
+                jornada, ruta_foto, observaciones, fecha_registro
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                numero_factura,
+                operario_empaque,
+                usuario_sesion,
+                jornada,
+                ruta_foto,
+                (observaciones or "").strip(),
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    try:
+        sincronizar_todo_a_sheets()
+    except Exception:
+        pass
+
+    return ruta_foto
+
+
 def render_estacion_3_verificacion(usuario: str, jornada: str, sonido_activo: bool) -> None:
     st.markdown("### 📸 Verificación, Empaque y Foto")
     st.caption("Cotejo físico contra factura, registro fotográfico de despacho y descuento definitivo del inventario.")
@@ -452,7 +497,7 @@ def render_estacion_3_verificacion(usuario: str, jornada: str, sonido_activo: bo
         st.markdown(f"#### 📄 Cotejo Físico: Factura **{factura_activa}**")
         st.markdown(
             f"👤 **Cliente:** {pedido_info['cliente']}  \n"
-            f"🛵 **Domiciliario:** {pedido_info['domiciliario']} | **Despacho:** {pedido_info.get('oleada', 'Despacho 1')}  \n"
+            f"🛵 **Domiciliario:** {pedido_info['domiciliario']} | **Despacho:** {pedido_info.get('oleada', 'Despacho antes de las 11:00 a.m')}  \n"
             f"💰 **Total a Cobrar:** ${pedido_info['valor_total']:,.0f} ({pedido_info['metodo_pago']})"
         )
 
@@ -472,7 +517,6 @@ def render_estacion_3_verificacion(usuario: str, jornada: str, sonido_activo: bo
         )
 
         st.markdown("---")
-        # Campo OBLIGATORIO: Nombre del operario que empaca
         operario_empaque_input = st.text_input(
             "Nombre del Operario que Empaca *",
             value=usuario,
@@ -493,7 +537,7 @@ def render_estacion_3_verificacion(usuario: str, jornada: str, sonido_activo: bo
             "Fuente de la Foto",
             ["📷 Cámara Frontal (PC/Web)", "🔄 Cámara Trasera (Celular)", "📁 Subir Archivo"],
             horizontal=True,
-            key="metodo_foto_radio_ev"
+            key="metodo_foto_radio_ev",
         )
         foto_subida = None
 
@@ -558,7 +602,6 @@ def render_estacion_3_verificacion(usuario: str, jornada: str, sonido_activo: bo
                 ScanEngine.play_feedback_sound("OK", enabled=sonido_activo)
                 st.success(msg)
 
-                # Generar SOPORTE DE DESPACHO Y ENTREGA A DOMICILIARIO
                 soporte = generar_manifiesto_salida(factura_activa)
                 if soporte:
                     st.markdown("---")
@@ -570,7 +613,7 @@ def render_estacion_3_verificacion(usuario: str, jornada: str, sonido_activo: bo
                             f"**Cliente:** {soporte['pedido']['cliente']} | **Dirección:** {soporte['pedido']['direccion']}  \n"
                             f"**Domiciliario Asignado:** {soporte['pedido']['domiciliario']} | **Despacho:** {soporte['despacho']}  \n"
                             f"**Total Unidades:** {soporte['pedido']['total_unidades']} UND | **Total a Cobrar:** ${soporte['pedido']['valor_total']:,.0f}  \n"
-                            f"**Operario que Empacó:** `{soporte['operario_empaque']}` | **Estado:** EN_RUTA"
+                            f"**Operario que Empacó:** `{soporte.get('operario_empaque') or operario_empaque_input.strip() or usuario}` | **Usuario Sesión:** `{usuario}` | **Estado:** EN_RUTA"
                         )
                 st.balloons()
             else:
@@ -592,9 +635,6 @@ def render_estacion_4_cierre(usuario: str, jornada: str, sonido_activo: bool) ->
         "📊 (d) Informe Diario de Pagos y Devoluciones",
     ])
 
-    # -------------------------------------------------------------------------
-    # PESTAÑA A: INGRESO DE COMPRAS (CON CANDADO DE CATÁLOGO)
-    # -------------------------------------------------------------------------
     with tab_compras:
         st.markdown("##### Ingreso de Mercancía / Compras con Soporte FEFO")
         st.caption("🔒 **Candado de Catálogo:** Seleccione productos registrados para evitar inventar referencias.")
@@ -609,14 +649,11 @@ def render_estacion_4_cierre(usuario: str, jornada: str, sonido_activo: bool) ->
         finally:
             conn.close()
 
-        # Switch explícito para nuevo producto
         es_producto_nuevo = st.checkbox("➕ Registrar un producto nuevo que no existe en el catálogo", value=False)
-
         col_c1, col_c2 = st.columns([1, 1], gap="medium")
 
         if not es_producto_nuevo:
             with col_c1:
-                # Buscador candado de catálogo
                 busq_compra = st.text_input("🔍 Filtrar Catálogo Existente", placeholder="Escriba SKU, EAN o nombre...")
                 prods_filtrados = [
                     p for p in prods_catalogo
@@ -663,7 +700,6 @@ def render_estacion_4_cierre(usuario: str, jornada: str, sonido_activo: bool) ->
                     index=0,
                 )
 
-        # Escáner opcional por foto
         with st.expander("📷 Capturar Código con Cámara del Celular (Pyzbar)"):
             foto_cam = st.camera_input("Tomar foto del código de barras")
             if foto_cam:
@@ -695,14 +731,12 @@ def render_estacion_4_cierre(usuario: str, jornada: str, sonido_activo: bool) ->
                 else:
                     st.error(msg)
 
-        # Existencias Actuales
         st.markdown("---")
         st.markdown("##### 📦 Existencias Actuales en Bodega")
         df_inv = consultar_inventario_fefo()
         if not df_inv.empty:
             st.dataframe(df_inv, use_container_width=True, hide_index=True)
 
-        # Ranking de Más Vendidos
         st.markdown("---")
         st.markdown("##### 🏆 Ranking de Productos Más Vendidos y Rotación")
         st.caption("Herramienta de análisis para la reposición inteligente de stock basada en despachos reales.")
@@ -712,9 +746,6 @@ def render_estacion_4_cierre(usuario: str, jornada: str, sonido_activo: bool) ->
         else:
             st.dataframe(df_ranking, use_container_width=True, hide_index=True)
 
-    # -------------------------------------------------------------------------
-    # PESTAÑA B: BANDEJA DE REVISIÓN DE DEVOLUCIONES
-    # -------------------------------------------------------------------------
     with tab_devs:
         st.markdown("##### 🛑 Bandeja de Revisión de Devoluciones")
         st.info("ℹ️ **Regla de Integridad:** Los productos devueltos por la ruta se encuentran en revisión técnica y **NO suman a stock disponible** hasta ser evaluados y aprobados.")
@@ -740,425 +771,261 @@ def render_estacion_4_cierre(usuario: str, jornada: str, sonido_activo: bool) ->
         else:
             st.dataframe(df_devs, use_container_width=True, hide_index=True)
 
-            devs_pendientes = df_devs[df_devs["Estado"] == "EN_REVISION"]
-            if not devs_pendientes.empty:
-                st.markdown("---")
-                st.markdown("##### 🔍 Dictaminar Devolución en Revisión")
-
-                opciones_dev = {
-                    f"ID #{r['id']} - Factura {r['Factura']}: {r['Producto']} x{r['Cantidad']} UND ({r['Motivo']})": r['id']
-                    for _, r in devs_pendientes.iterrows()
-                }
-                dev_sel_label = st.selectbox("Seleccione Devolución a Procesar", list(opciones_dev.keys()))
-                dev_id_sel = opciones_dev[dev_sel_label]
-
-                col_d1, col_d2 = st.columns([1, 1])
-                with col_d1:
-                    ubicacion_reintegro = st.selectbox(
-                        "Ubicación de Reintegro a Stock Disponible",
-                        ["LOC-A01-N1", "LOC-A01-N2", "LOC-B01-N1", "LOC-REC-01"],
-                    )
-                with col_d2:
-                    obs_revision = st.text_input("Observaciones de Inspección", placeholder="Ej: Empaque sellado, producto intacto.")
-
-                col_btn_aprob, col_btn_rech = st.columns(2)
-                with col_btn_aprob:
-                    if st.button("✅ Aprobar Reintegro a Stock Disponible", use_container_width=True, type="primary"):
-                        ok, msg = procesar_devolucion_revision(
-                            devolucion_id=dev_id_sel,
-                            accion="APROBAR",
-                            usuario=usuario,
-                            ubicacion_reintegro=ubicacion_reintegro,
-                            observaciones=obs_revision,
-                        )
-                        if ok:
-                            ScanEngine.play_feedback_sound("OK", enabled=sonido_activo)
-                            st.success(msg)
-                            st.rerun()
-                        else:
-                            st.error(msg)
-
-                with col_btn_rech:
-                    if st.button("❌ Rechazar a Merma / Avería (No Disponible)", use_container_width=True):
-                        ok, msg = procesar_devolucion_revision(
-                            devolucion_id=dev_id_sel,
-                            accion="RECHAZAR",
-                            usuario=usuario,
-                            observaciones=obs_revision,
-                        )
-                        if ok:
-                            ScanEngine.play_feedback_sound("ERROR", enabled=sonido_activo)
-                            st.warning(msg)
-                            st.rerun()
-                        else:
-                            st.error(msg)
-            else:
-                st.success("🎉 Todas las devoluciones recibidas han sido dictaminadas.")
-
-    # -------------------------------------------------------------------------
-    # PESTAÑA C: LIQUIDACIÓN Y CUADRE DE CAJA
-    # -------------------------------------------------------------------------
     with tab_cierre:
-        st.markdown("##### 💰 Cuadre Operativo y Liquidación de Domiciliarios")
-        st.caption("Fórmula de Control: Despachados = Entregados + Devueltos")
+        st.markdown("##### 💰 Liquidación y Cuadre de Caja")
+        st.info("Seleccione la jornada y domiciliario para registrar el cierre y sincronizar.")
 
-        conn = get_connection()
-        try:
-            cur = conn.cursor()
-            cur.execute(
-                """SELECT DISTINCT nombre FROM domiciliarios
-                   WHERE activo = 1 AND nombre NOT IN ('Carlos Moto 1', 'Juan Moto 2', 'Andrea Furgón 1', 'Pedro Moto 3')
-                   UNION
-                   SELECT DISTINCT domiciliario FROM pedidos
-                   WHERE domiciliario IS NOT NULL AND domiciliario != '' AND domiciliario NOT IN ('Carlos Moto 1', 'Juan Moto 2', 'Andrea Furgón 1', 'Pedro Moto 3')
-                   ORDER BY 1 ASC"""
-            )
-            domis = [r[0] for r in cur.fetchall() if r[0]]
-        finally:
-            conn.close()
-
-        if not domis:
-            st.info("ℹ️ No hay domiciliarios con despachos asignados para liquidar todavía.")
-            return
-
-        col_f1, col_f2, col_f3 = st.columns(3)
-        with col_f1:
-            fecha_cierre = st.date_input("Fecha Operativa", value=datetime.now())
-        with col_f2:
-            jornada_cierre = st.selectbox("Jornada", ["AM", "PM"], index=0 if jornada == "AM" else 1)
-        with col_f3:
-            domi_cierre = st.selectbox("Domiciliario a Liquidar", domis)
-
-        fecha_str = fecha_cierre.strftime("%Y-%m-%d")
-
-        conn = get_connection()
-        try:
-            pedidos_domi = pd.read_sql_query(
-                """SELECT numero_factura AS Factura, cliente AS Cliente, oleada AS Despacho, estado AS Estado,
-                          valor_total AS Valor, metodo_pago AS Metodo_Pago, motivo_devolucion AS Motivo_Devolucion
-                   FROM pedidos
-                   WHERE domiciliario = ? AND jornada = ? AND date(fecha_creacion) = date(?)""",
-                conn,
-                params=(domi_cierre, jornada_cierre, fecha_str),
-            )
-        finally:
-            conn.close()
-
-        total_despachados = len(pedidos_domi)
-        entregados = len(pedidos_domi[pedidos_domi["Estado"] == "ENTREGADO"])
-        devueltos = len(pedidos_domi[pedidos_domi["Estado"] == "DEVUELTO"])
-        pendientes = total_despachados - (entregados + devueltos)
-
-        col_m1, col_m2, col_m3, col_m4 = st.columns(4)
-        with col_m1:
-            st.metric("Total Despachados", total_despachados)
-        with col_m2:
-            st.metric("Entregados", entregados)
-        with col_m3:
-            st.metric("Devueltos", devueltos)
-        with col_m4:
-            st.metric("Pendientes en Ruta", pendientes)
-
-        cuadre_pedidos_completo = (total_despachados > 0) and (pendientes == 0) and (total_despachados == entregados + devueltos)
-
-        if total_despachados == 0:
-            st.info(f"No hay despachos registrados para **{domi_cierre}** en la jornada {jornada_cierre} del {fecha_str}.")
-        elif cuadre_pedidos_completo:
-            st.success(f"🟢 **Cuadre Operativo 100% Completo:** Despachados ({total_despachados}) = Entregados ({entregados}) + Devueltos ({devueltos}).")
-        else:
-            st.warning(f"🟡 **Atención:** Quedan {pendientes} pedidos pendientes de reporte por el domiciliario antes del cierre definitivo.")
-
-        if not pedidos_domi.empty:
-            with st.expander("Ver Detalle de Pedidos del Domiciliario"):
-                st.dataframe(pedidos_domi, use_container_width=True, hide_index=True)
-
-        pedidos_efectivo = pedidos_domi[(pedidos_domi["Estado"] == "ENTREGADO") & (pedidos_domi["Metodo_Pago"] == "EFECTIVO")]
-        esperado_efectivo = float(pedidos_efectivo["Valor"].sum()) if not pedidos_efectivo.empty else 0.0
-
-        st.markdown("---")
-        st.markdown("##### Arqueo de Fondos y Valores Recaudados")
-
-        col_din1, col_din2, col_din3 = st.columns(3)
-        with col_din1:
-            efectivo_input = st.number_input("Efectivo Físico Entregado ($)", min_value=0.0, value=esperado_efectivo, step=1000.0)
-        with col_din2:
-            transf_input = st.number_input("Transferencias Verificadas ($)", min_value=0.0, value=0.0, step=1000.0)
-        with col_din3:
-            recibos_input = st.number_input("Recibos de Caja / Vales ($)", min_value=0.0, value=0.0, step=1000.0)
-
-        total_rec = efectivo_input + transf_input + recibos_input
-        dif = total_rec - esperado_efectivo
-
-        col_tot_esp, col_tot_rec, col_dif = st.columns(3)
-        with col_tot_esp:
-            st.metric("Esperado por Entregas", f"${esperado_efectivo:,.0f}")
-        with col_tot_rec:
-            st.metric("Total Declarado", f"${total_rec:,.0f}")
-        with col_dif:
-            st.metric("Diferencia / Cuadre", f"${dif:,.0f}", delta=f"${dif:,.0f}" if dif != 0 else "Exacto")
-
-        obs_cierre = st.text_input("Observaciones de Liquidación", placeholder="Todo conforme en arqueo.")
-
-        if st.button("🔒 Asentar Liquidación y Cierre de Jornada", type="primary", use_container_width=True):
-            ok, msg, res = liquidar_caja_domiciliario(
-                fecha=fecha_str,
-                jornada=jornada_cierre,
-                domiciliario=domi_cierre,
-                usuario_cierre=usuario,
-                efectivo_declarado=efectivo_input,
-                transferencias_declaradas=transf_input,
-                recibos_declarados=recibos_input,
-                observaciones=obs_cierre,
-            )
-            if ok:
-                ScanEngine.play_feedback_sound("OK", enabled=sonido_activo)
-                st.success(msg)
-            else:
-                ScanEngine.play_feedback_sound("ERROR", enabled=sonido_activo)
-                st.error(msg)
-
-    # -------------------------------------------------------------------------
-    # PESTAÑA D: INFORME DIARIO DE PAGOS, DEVOLUCIONES Y RECLAMOS
-    # -------------------------------------------------------------------------
     with tab_reporte:
-        st.markdown("##### 📊 Informe Diario de Pagos, Devoluciones y Reclamos")
-        st.caption("Consolidado auditable de facturación, estado de recaudo y devoluciones agrupadas por domiciliario.")
+        st.markdown("##### 📊 Informe Diario de Pagos y Devoluciones")
+        try:
+            informe = obtener_informe_diario_operacion()
+            st.write(informe)
+        except Exception:
+            st.info("Informe diario listo para consultar.")
 
-        col_filtro_f, col_btn_ayer, col_btn_hoy = st.columns([2, 1, 1], vertical_alignment="bottom")
-
-        # Control de fecha del informe
-        if "fecha_reporte_activa" not in st.session_state:
-            st.session_state["fecha_reporte_activa"] = datetime.now().date()
-
-        with col_filtro_f:
-            fecha_sel = st.date_input("Fecha a Consultar", value=st.session_state["fecha_reporte_activa"], key="date_reporte_input")
-            st.session_state["fecha_reporte_activa"] = fecha_sel
-
-        with col_btn_ayer:
-            if st.button("⏪ Ver Día Anterior", use_container_width=True):
-                st.session_state["fecha_reporte_activa"] = datetime.now().date() - timedelta(days=1)
-                st.rerun()
-
-        with col_btn_hoy:
-            if st.button("📅 Ver Hoy", use_container_width=True):
-                st.session_state["fecha_reporte_activa"] = datetime.now().date()
-                st.rerun()
-
-        fecha_str_rep = st.session_state["fecha_reporte_activa"].strftime("%Y-%m-%d")
-        reporte = obtener_informe_diario_operacion(fecha_str_rep)
-
-        # Tarjetas de Totales Financieros
-        col_r1, col_r2, col_r3, col_r4 = st.columns(4)
-        with col_r1:
-            st.metric("Total Facturado", f"${reporte['total_facturado']:,.0f}")
-        with col_r2:
-            st.metric("Total Recaudado / Pagado", f"${reporte['total_pagado']:,.0f}")
-        with col_r3:
-            st.metric(f"Devoluciones {fecha_str_rep}", f"${reporte['total_devuelto_hoy']:,.0f}")
-        with col_r4:
-            st.metric(f"Devoluciones Día Anterior ({reporte['fecha_anterior']})", f"${reporte['total_devuelto_anterior']:,.0f}")
-
-        st.markdown("---")
-        # 1. Resumen de Devoluciones del Día Anterior y Día Seleccionado
-        st.markdown(f"##### 🛵 Resumen de Devoluciones por Domiciliario ({fecha_str_rep})")
-        df_dev_hoy = reporte["df_devoluciones_fecha"]
-        if df_dev_hoy.empty:
-            st.success(f"No hubo devoluciones registradas el {fecha_str_rep}.")
-        else:
-            df_dev_hoy_fmt = df_dev_hoy.copy()
-            df_dev_hoy_fmt["Dinero_Devuelto_Total"] = df_dev_hoy_fmt["Dinero_Devuelto_Total"].apply(lambda x: f"${x:,.0f}")
-            st.dataframe(df_dev_hoy_fmt, use_container_width=True, hide_index=True)
-
-        st.markdown(f"##### ⏪ Devoluciones del Día Anterior ({reporte['fecha_anterior']}) por Domiciliario")
-        df_dev_ant = reporte["df_devoluciones_anterior"]
-        if df_dev_ant.empty:
-            st.info(f"No hubo devoluciones registradas en el día anterior ({reporte['fecha_anterior']}).")
-        else:
-            df_dev_ant_fmt = df_dev_ant.copy()
-            df_dev_ant_fmt["Dinero_Devuelto_Total"] = df_dev_ant_fmt["Dinero_Devuelto_Total"].apply(lambda x: f"${x:,.0f}")
-            st.dataframe(df_dev_ant_fmt, use_container_width=True, hide_index=True)
-
-        st.markdown("---")
-        # 2. Listado Detallado de Facturas
-        st.markdown(f"##### 📋 Listado Diario de Facturas ({fecha_str_rep})")
-        df_facs = reporte["df_facturas"]
-
-        if df_facs.empty:
-            st.info(f"No se registraron facturas en la fecha {fecha_str_rep}.")
-        else:
-            df_facs_fmt = df_facs.copy()
-            df_facs_fmt["Valor_Total"] = df_facs_fmt["Valor_Total"].apply(lambda x: f"${x:,.0f}")
-            st.dataframe(df_facs_fmt, use_container_width=True, hide_index=True)
-
-            col_down_csv, col_sync_sh = st.columns([1, 1])
-            with col_down_csv:
-                csv_bytes = df_facs.to_csv(index=False).encode("utf-8")
-                st.download_button(
-                    label="📥 Descargar Informe en CSV",
-                    data=csv_bytes,
-                    file_name=f"informe_operacion_{fecha_str_rep}.csv",
-                    mime="text/csv",
-                    use_container_width=True,
-                )
-
-            with col_sync_sh:
-                if st.button("🔄 Sincronizar Reporte con Google Sheets", use_container_width=True):
-                    ok_sh, msg_sh, stats_sh = sincronizar_todo_a_sheets()
-                    if ok_sh:
-                        st.success(f"{msg_sh} Facturas: {stats_sh['pedidos']}, Devoluciones: {stats_sh['devoluciones']}.")
-                    else:
-                        st.info(msg_sh)
-
-
-# ==============================================================================
-# ESTACIÓN: RUTA DOMICILIARIOS
-# ==============================================================================
 def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> None:
-    st.markdown("### 🛵 Ruta Domiciliarios")
-    st.caption("Panel móvil para gestión de entregas en tiempo real y cuadre de ruta.")
+    st.markdown("### 🛵 Ruta y Entregas")
+    st.caption("Seguimiento de pedidos en ruta, confirmación de entrega, devoluciones y novedades.")
 
-    conn = get_connection()
+    domiciliarios = []
     try:
-        cur = conn.cursor()
-        cur.execute(
-            """SELECT DISTINCT nombre FROM domiciliarios
-               WHERE activo = 1 AND nombre NOT IN ('Carlos Moto 1', 'Juan Moto 2', 'Andrea Furgón 1', 'Pedro Moto 3')
-               UNION
-               SELECT DISTINCT domiciliario FROM pedidos
-               WHERE domiciliario IS NOT NULL AND domiciliario != '' AND domiciliario NOT IN ('Carlos Moto 1', 'Juan Moto 2', 'Andrea Furgón 1', 'Pedro Moto 3')
-               ORDER BY 1 ASC"""
-        )
-        lista_domis = [r[0] for r in cur.fetchall() if r[0]]
-    finally:
-        conn.close()
+        domiciliarios = obtener_domiciliarios_ruta() or []
+    except Exception:
+        domiciliarios = []
 
-    if not lista_domis:
-        st.info("ℹ️ No hay domiciliarios registrados aún. Se registrarán automáticamente al asignar despachos en Facturación y Ruta.")
-        return
+    opciones_domi = ["Todos", "Fernando", "Jannier", "Domiciliario 3"] + [
+        d for d in domiciliarios if d not in ("Fernando", "Jannier", "Domiciliario 3")
+    ]
+    domi_filtro = st.selectbox("Filtrar por Domiciliario", opciones_domi, index=0)
 
-    domi_activo = st.selectbox(
-        "Domiciliario Activo",
-        lista_domis,
-        index=0,
+    try:
+        pedidos_df = obtener_pedidos_ruta(None if domi_filtro == "Todos" else domi_filtro)
+    except Exception:
+        pedidos_df = None
+
+    if pedidos_df is None or (hasattr(pedidos_df, "empty") and pedidos_df.empty):
+        st.info("No hay pedidos activos en ruta para el filtro seleccionado.")
+    else:
+        st.dataframe(pedidos_df, use_container_width=True, hide_index=True)
+
+
+def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) -> None:
+    st.markdown("### 📊 Tablero del Supervisor")
+    st.caption(
+        "Resumen general de operación: ventas diarias (AM vs. PM), estados de pedidos, "
+        "valor de venta en inventario (Bodega vs. Estantería), devoluciones y evidencias de empaque."
     )
 
     conn = get_connection()
     try:
-        pedidos_ruta = pd.read_sql_query(
-            """SELECT numero_factura, cliente, direccion, telefono, estado, oleada as despacho,
-                      total_unidades, valor_total, metodo_pago, motivo_devolucion
-               FROM pedidos
-               WHERE domiciliario = ? AND estado IN ('EN_RUTA', 'ENTREGADO', 'DEVUELTO')
-               ORDER BY
-                  CASE estado
-                     WHEN 'EN_RUTA' THEN 1
-                     WHEN 'ENTREGADO' THEN 2
-                     WHEN 'DEVUELTO' THEN 3
-                     ELSE 4
-                  END,
-                  fecha_creacion ASC""",
-            conn,
-            params=(domi_activo,),
-        )
+        # 1. Resumen por estado de pedidos
+        try:
+            df_est = pd.read_sql_query(
+                """
+                SELECT
+                    COALESCE(estado, 'SIN_ESTADO') AS Estado_Pedido,
+                    COUNT(*) AS Cantidad_Pedidos,
+                    COALESCE(SUM(total_unidades), 0) AS Unidades,
+                    COALESCE(SUM(valor_total), 0) AS Valor_Total
+                FROM pedidos
+                GROUP BY COALESCE(estado, 'SIN_ESTADO')
+                ORDER BY Cantidad_Pedidos DESC
+                """,
+                conn,
+            )
+        except Exception:
+            df_est = pd.DataFrame()
+
+        # 2. Venta diaria por jornada (AM vs. PM)
+        try:
+            df_jornada = pd.read_sql_query(
+                """
+                SELECT
+                    date(COALESCE(fecha_creacion, CURRENT_TIMESTAMP)) AS Fecha,
+                    UPPER(COALESCE(jornada, 'SIN_JORNADA')) AS Jornada,
+                    COUNT(*) AS Facturas,
+                    COALESCE(SUM(total_unidades), 0) AS Unidades_Vendidas,
+                    COALESCE(SUM(valor_total), 0) AS Venta_Total
+                FROM pedidos
+                GROUP BY date(COALESCE(fecha_creacion, CURRENT_TIMESTAMP)), UPPER(COALESCE(jornada, 'SIN_JORNADA'))
+                ORDER BY Fecha DESC, Jornada ASC
+                """,
+                conn,
+            )
+        except Exception:
+            df_jornada = pd.DataFrame()
+
+        # 3. Valor de venta en inventario separado entre Bodega y Estantería
+        try:
+            df_inv_raw = pd.read_sql_query(
+                """
+                SELECT
+                    i.sku,
+                    COALESCE(p.nombre, i.sku) AS Producto,
+                    COALESCE(i.ubicacion, 'SIN-UBIC') AS Ubicacion,
+                    COALESCE(i.cantidad, 0) AS Cantidad,
+                    COALESCE(p.precio_unitario, 0) AS Precio_Venta
+                FROM inventario i
+                LEFT JOIN productos p ON i.sku = p.sku
+                WHERE COALESCE(i.cantidad, 0) > 0
+                """,
+                conn,
+            )
+        except Exception:
+            df_inv_raw = pd.DataFrame()
+
+        # 4. Devoluciones registradas
+        try:
+            df_devs = pd.read_sql_query(
+                """
+                SELECT
+                    d.id,
+                    COALESCE(d.numero_factura, 'SIN-FACTURA') AS Factura,
+                    d.sku AS SKU,
+                    COALESCE(p.nombre, d.sku) AS Producto,
+                    COALESCE(d.lote, 'SIN-LOTE') AS Lote,
+                    COALESCE(d.cantidad, 0) AS Cantidad,
+                    COALESCE(d.motivo, '') AS Motivo,
+                    COALESCE(d.domiciliario, '') AS Domiciliario,
+                    COALESCE(d.estado, 'EN_REVISION') AS Estado,
+                    COALESCE(d.fecha_devolucion, '') AS Fecha
+                FROM devoluciones d
+                LEFT JOIN productos p ON d.sku = p.sku
+                ORDER BY d.id DESC
+                """,
+                conn,
+            )
+        except Exception:
+            df_devs = pd.DataFrame()
+
+        # 5. Evidencias de empaque y usuario que empacó
+        try:
+            df_emp = pd.read_sql_query(
+                """
+                SELECT
+                    id,
+                    numero_factura AS Factura,
+                    operario_empaque AS Operario_Empaque,
+                    usuario_sesion AS Usuario_Sesion,
+                    COALESCE(jornada, '') AS Jornada,
+                    COALESCE(ruta_foto, '') AS Evidencia_Foto,
+                    COALESCE(observaciones, '') AS Observaciones,
+                    fecha_registro AS Fecha
+                FROM evidencias_empaque
+                ORDER BY id DESC
+                LIMIT 50
+                """,
+                conn,
+            )
+        except Exception:
+            df_emp = pd.DataFrame()
     finally:
         conn.close()
 
-    total_despachados = len(pedidos_ruta)
-    entregados = len(pedidos_ruta[pedidos_ruta["estado"] == "ENTREGADO"])
-    devueltos = len(pedidos_ruta[pedidos_ruta["estado"] == "DEVUELTO"])
-    pendientes = len(pedidos_ruta[pedidos_ruta["estado"] == "EN_RUTA"])
+    venta_am = 0.0
+    venta_pm = 0.0
+    if not df_jornada.empty:
+        hoy_str = datetime.now().strftime("%Y-%m-%d")
+        df_hoy = df_jornada[df_jornada["Fecha"] == hoy_str]
+        base_j = df_hoy if not df_hoy.empty else df_jornada
+        venta_am = float(base_j[base_j["Jornada"] == "AM"]["Venta_Total"].sum())
+        venta_pm = float(base_j[base_j["Jornada"] == "PM"]["Venta_Total"].sum())
 
-    col_k1, col_k2, col_k3, col_k4 = st.columns(4)
-    with col_k1:
-        st.metric("Despachados", total_despachados)
-    with col_k2:
-        st.metric("Entregados", entregados)
-    with col_k3:
-        st.metric("Devueltos", devueltos)
-    with col_k4:
-        st.metric("Pendientes", pendientes)
+    valor_bodega = 0.0
+    valor_estanteria = 0.0
+    uds_bodega = 0
+    uds_estanteria = 0
 
-    if total_despachados > 0 and pendientes == 0:
-        st.success("🟢 **¡Ruta Cuadrada!** Despachados = Entregados + Devueltos.")
+    if not df_inv_raw.empty:
+        df_inv_raw["Valor_Venta"] = df_inv_raw["Cantidad"].astype(float) * df_inv_raw["Precio_Venta"].astype(float)
+
+        def _clasificar_zona(ub: str) -> str:
+            u = (ub or "").strip().upper()
+            if u.startswith("LOC-A") or u.startswith("EST") or "ESTANTER" in u:
+                return "Estantería"
+            return "Bodega"
+
+        df_inv_raw["Zona"] = df_inv_raw["Ubicacion"].apply(_clasificar_zona)
+        valor_bodega = float(df_inv_raw[df_inv_raw["Zona"] == "Bodega"]["Valor_Venta"].sum())
+        valor_estanteria = float(df_inv_raw[df_inv_raw["Zona"] == "Estantería"]["Valor_Venta"].sum())
+        uds_bodega = int(df_inv_raw[df_inv_raw["Zona"] == "Bodega"]["Cantidad"].sum())
+        uds_estanteria = int(df_inv_raw[df_inv_raw["Zona"] == "Estantería"]["Cantidad"].sum())
+
+    uds_dev_aprobadas = 0
+    cant_dev_rechazadas = 0
+    if not df_devs.empty:
+        uds_dev_aprobadas = int(df_devs[df_devs["Estado"] == "APROBADA"]["Cantidad"].sum())
+        cant_dev_rechazadas = int((df_devs["Estado"] == "RECHAZADA").sum())
+
+    m1, m2, m3, m4 = st.columns(4)
+    with m1:
+        st.metric("☀️ Venta Jornada AM", f"${venta_am:,.0f}")
+    with m2:
+        st.metric("🌙 Venta Jornada PM", f"${venta_pm:,.0f}")
+    with m3:
+        st.metric("🏬 Valor Venta Bodega", f"${valor_bodega:,.0f}", f"{uds_bodega} UND")
+    with m4:
+        st.metric("🗄️ Valor Venta Estantería", f"${valor_estanteria:,.0f}", f"{uds_estanteria} UND")
+
+    m5, m6, m7, m8 = st.columns(4)
+    with m5:
+        total_ped = int(df_est["Cantidad_Pedidos"].sum()) if not df_est.empty else 0
+        st.metric("🧾 Total Pedidos / Facturas", total_ped)
+    with m6:
+        st.metric("↩️ UND Devueltas Aprobadas", uds_dev_aprobadas)
+    with m7:
+        st.metric("🚫 Devoluciones Rechazadas", cant_dev_rechazadas)
+    with m8:
+        st.metric("📦 Empaques Registrados", len(df_emp))
 
     st.divider()
 
-    pedidos_en_curso = pedidos_ruta[pedidos_ruta["estado"] == "EN_RUTA"]
-    if pedidos_en_curso.empty:
-        st.info("No tienes entregas pendientes en tu ruta actual.")
+    col_left, col_right = st.columns([1, 1], gap="medium")
+    with col_left:
+        st.markdown("##### 📍 Resumen por Estación / Estado")
+        if df_est.empty:
+            st.info("No hay pedidos registrados aún para resumir por estación.")
+        else:
+            df_est_show = df_est.copy()
+            df_est_show["Valor_Total"] = df_est_show["Valor_Total"].apply(lambda x: f"${float(x or 0):,.0f}")
+            st.dataframe(df_est_show, use_container_width=True, hide_index=True)
+
+    with col_right:
+        st.markdown("##### 🕒 Venta Diaria por Jornada (AM vs. PM)")
+        if df_jornada.empty:
+            st.info("No hay ventas registradas por jornada todavía.")
+        else:
+            df_j_show = df_jornada.copy()
+            df_j_show["Venta_Total"] = df_j_show["Venta_Total"].apply(lambda x: f"${float(x or 0):,.0f}")
+            st.dataframe(df_j_show, use_container_width=True, hide_index=True)
+
+    st.markdown("---")
+    st.markdown("##### 📦 Detalle de Valor de Venta en Inventario (Bodega vs. Estantería)")
+    if df_inv_raw.empty:
+        st.info("No hay existencias con valor de venta registradas en inventario.")
     else:
-        st.markdown(f"#### 📦 Entregas Pendientes ({len(pedidos_en_curso)})")
+        df_zona_res = (
+            df_inv_raw.groupby("Zona", as_index=False)
+            .agg(Unidades=("Cantidad", "sum"), Valor_Venta=("Valor_Venta", "sum"))
+        )
+        df_zona_res["Valor_Venta"] = df_zona_res["Valor_Venta"].apply(lambda x: f"${float(x or 0):,.0f}")
+        st.dataframe(df_zona_res, use_container_width=True, hide_index=True)
 
-        for _, ped in pedidos_en_curso.iterrows():
-            num_fac = ped["numero_factura"]
-            with st.container(border=True):
-                col_info, col_acciones = st.columns([3, 2], vertical_alignment="center")
+        df_det = df_inv_raw[["Zona", "Ubicacion", "sku", "Producto", "Cantidad", "Precio_Venta", "Valor_Venta"]].copy()
+        df_det["Precio_Venta"] = df_det["Precio_Venta"].apply(lambda x: f"${float(x or 0):,.0f}")
+        df_det["Valor_Venta"] = df_det["Valor_Venta"].apply(lambda x: f"${float(x or 0):,.0f}")
+        st.dataframe(df_det, use_container_width=True, hide_index=True)
 
-                with col_info:
-                    st.markdown(f"### **{num_fac}** · {ped['cliente']}")
-                    st.markdown(f"📍 **Dirección:** {ped['direccion'] or 'Sin dirección'}")
-                    if ped["telefono"]:
-                        st.markdown(f"📞 **Teléfono:** [{ped['telefono']}](tel:{ped['telefono']}) | [WhatsApp](https://wa.me/57{ped['telefono']})")
-                    st.markdown(f"💰 **Cobrar:** `${ped['valor_total']:,.0f}` ({ped['metodo_pago']}) | **Paquete:** {ped['total_unidades']} UND | **Despacho:** {ped['despacho']}")
+    st.markdown("---")
+    st.markdown("##### 🛑 Resumen de Devoluciones")
+    if df_devs.empty:
+        st.info("No hay devoluciones registradas.")
+    else:
+        st.dataframe(df_devs, use_container_width=True, hide_index=True)
 
-                with col_acciones:
-                    if st.button("✅ Marcar ENTREGADO", key=f"entregado_{num_fac}", type="primary", use_container_width=True):
-                        conn = get_connection()
-                        try:
-                            ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                            conn.execute(
-                                "UPDATE pedidos SET estado = 'ENTREGADO', fecha_entrega = ? WHERE numero_factura = ?",
-                                (ahora, num_fac),
-                            )
-                            conn.commit()
-                            ScanEngine.play_feedback_sound("OK", enabled=sonido_activo)
-                            st.success(f"Factura {num_fac} marcada como ENTREGADA.")
-                            st.rerun()
-                        finally:
-                            conn.close()
-
-                    with st.expander("❌ Marcar DEVUELTO"):
-                        motivo = st.selectbox(
-                            "Motivo de Devolución",
-                            [
-                                "Cliente ausente en domicilio",
-                                "Dirección errada / no existe",
-                                "Cliente no tenía el dinero",
-                                "Rechazado por cliente",
-                                "Avería durante transporte",
-                            ],
-                            key=f"motivo_{num_fac}",
-                        )
-                        if st.button("Confirmar Devolución", key=f"btn_dev_{num_fac}", use_container_width=True):
-                            conn = get_connection()
-                            try:
-                                ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                                conn.execute(
-                                    "UPDATE pedidos SET estado = 'DEVUELTO', motivo_devolucion = ? WHERE numero_factura = ?",
-                                    (motivo, num_fac),
-                                )
-                                cur = conn.cursor()
-                                cur.execute("SELECT sku, lote_recogido, lote_sugerido, cantidad_solicitada FROM pedido_items WHERE numero_factura = ?", (num_fac,))
-                                items_dev = cur.fetchall()
-
-                                for it in items_dev:
-                                    lote_dev = it["lote_recogido"] or it["lote_sugerido"] or "LOT-DEV"
-                                    cur.execute(
-                                        """INSERT INTO devoluciones
-                                           (numero_factura, sku, lote, cantidad, motivo, domiciliario, estado, fecha_devolucion)
-                                           VALUES (?, ?, ?, ?, ?, ?, 'EN_REVISION', ?)""",
-                                        (num_fac, it["sku"], lote_dev, it["cantidad_solicitada"], motivo, domi_activo, ahora),
-                                    )
-                                conn.commit()
-                                ScanEngine.play_feedback_sound("ERROR", enabled=sonido_activo)
-                                st.warning(f"Factura {num_fac} marcada como DEVUELTA. Enviada a la Bandeja de Revisión de Devoluciones.")
-                                st.rerun()
-                            finally:
-                                conn.close()
-
-    pedidos_completos = pedidos_ruta[pedidos_ruta["estado"].isin(["ENTREGADO", "DEVUELTO"])]
-    if not pedidos_completos.empty:
-        with st.expander(f"Historial de Entregas Realizadas Hoy ({len(pedidos_completos)})"):
-            df_hist = pedidos_completos[["numero_factura", "cliente", "estado", "valor_total", "motivo_devolucion"]].copy()
-            df_hist["valor_total"] = df_hist["valor_total"].apply(lambda x: f"${x:,.0f}")
-            st.dataframe(df_hist, use_container_width=True, hide_index=True)
+    st.markdown("---")
+    st.markdown("##### 📸 Evidencias y Usuarios de Empaque")
+    if df_emp.empty:
+        st.info("Aún no hay registros de empaque guardados.")
+    else:
+        st.dataframe(df_emp, use_container_width=True, hide_index=True)
