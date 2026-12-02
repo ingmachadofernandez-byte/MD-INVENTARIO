@@ -20,22 +20,40 @@ SCOPES = [
 
 DEFAULT_SPREADSHEET_ID = "1MPonaYaN7H5_TC3YHkgzFSnHPau0o4oGc0Jk7Pfcl2g"
 
+FACTURAS_HEADERS = [
+    "Fecha",
+    "Factura",
+    "Cliente",
+    "Direccion",
+    "Telefono",
+    "Despacho",
+    "Domiciliario",
+    "Unidades",
+    "Valor",
+    "Medio Pago",
+    "Estado",
+    "Usuario Creación",
+    "Usuario Empaque",
+    "Jornada",
+    "Fecha Entrega",
+]
+
 
 def get_spreadsheet_client():
     """Obtiene el cliente autenticado de Google Sheets de forma desacoplada y segura."""
     if not GSPREAD_AVAILABLE:
         return None, "Librerías gspread/google-auth no disponibles en el entorno."
 
-    if "gcp_service_account" not in st.secrets:
-        return None, "Google Sheets no configurado: Falta 'gcp_service_account' en Streamlit Secrets."
-
-    spreadsheet_id = str(
-        st.secrets.get("spreadsheet_id") or DEFAULT_SPREADSHEET_ID
-    ).strip()
-    if not spreadsheet_id:
-        return None, "Falta 'spreadsheet_id' en Streamlit Secrets."
-
     try:
+        if "gcp_service_account" not in st.secrets:
+            return None, "Google Sheets no configurado: Falta 'gcp_service_account' en Streamlit Secrets."
+
+        spreadsheet_id = str(
+            st.secrets.get("spreadsheet_id") or DEFAULT_SPREADSHEET_ID
+        ).strip()
+        if not spreadsheet_id:
+            return None, "Falta 'spreadsheet_id' en Streamlit Secrets."
+
         sa_info = dict(st.secrets["gcp_service_account"])
         if "private_key" in sa_info and isinstance(sa_info["private_key"], str):
             sa_info["private_key"] = sa_info["private_key"].replace("\\n", "\n")
@@ -52,7 +70,7 @@ def _obtener_o_crear_hoja(spreadsheet, titulo: str, encabezados: List[str]):
     try:
         ws = spreadsheet.worksheet(titulo)
     except Exception:
-        ws = spreadsheet.add_worksheet(title=titulo, rows=2000, cols=max(12, len(encabezados) + 2))
+        ws = spreadsheet.add_worksheet(title=titulo, rows=2000, cols=max(15, len(encabezados) + 2))
         ws.append_row(encabezados, value_input_option="USER_ENTERED")
     return ws
 
@@ -103,24 +121,84 @@ def sincronizar_factura_a_sheets(
     metodo_pago: str,
     estado: str,
     usuario: str,
+    direccion: str = "",
+    telefono: str = "",
+    jornada: str = "AM",
+    usuario_empaque: str = "",
+    fecha_entrega: str = "",
 ) -> Tuple[bool, str]:
-    """Sincroniza el registro de una factura con Google Sheets."""
+    """Sincroniza o actualiza el registro de una factura con Google Sheets alineado por encabezados."""
     spreadsheet, err = get_spreadsheet_client()
     if err or spreadsheet is None:
         return False, err or "Google Sheets no disponible."
 
+    # Completar datos desde SQLite si no fueron pasados explícitamente
+    fecha_creacion = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    usuario_creacion = usuario
+    conn = get_connection()
     try:
-        ws = _obtener_o_crear_hoja(
-            spreadsheet,
-            "Facturas",
-            ["Fecha", "Factura", "Cliente", "Despacho", "Domiciliario", "Unidades", "Valor", "Medio Pago", "Estado", "Usuario"],
-        )
-        ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        ws.append_row(
-            [ahora, numero_factura, cliente, despacho, domiciliario, total_unidades, valor_total, metodo_pago, estado, usuario],
-            value_input_option="USER_ENTERED",
-        )
-        return True, f"Factura {numero_factura} sincronizada con Google Sheets."
+        row_db = conn.execute(
+            """SELECT fecha_creacion, direccion, telefono, jornada,
+                      COALESCE(usuario_creacion, '') as usuario_creacion,
+                      COALESCE(usuario_empaque, '') as usuario_empaque,
+                      COALESCE(fecha_entrega, '') as fecha_entrega
+               FROM pedidos WHERE numero_factura = ?""",
+            (numero_factura,),
+        ).fetchone()
+        if row_db:
+            fecha_creacion = row_db["fecha_creacion"] or fecha_creacion
+            direccion = direccion or (row_db["direccion"] or "")
+            telefono = telefono or (row_db["telefono"] or "")
+            jornada = row_db["jornada"] or jornada
+            usuario_creacion = row_db["usuario_creacion"] or usuario_creacion
+            usuario_empaque = usuario_empaque or (row_db["usuario_empaque"] or "")
+            fecha_entrega = fecha_entrega or (row_db["fecha_entrega"] or "")
+    except Exception:
+        pass
+    finally:
+        conn.close()
+
+    try:
+        ws = _obtener_o_crear_hoja(spreadsheet, "Facturas", FACTURAS_HEADERS)
+        headers = ws.row_values(1) or FACTURAS_HEADERS
+
+        valores_por_col = {
+            "Fecha": fecha_creacion,
+            "Factura": numero_factura,
+            "Cliente": cliente,
+            "Direccion": direccion,
+            "Telefono": telefono,
+            "Despacho": despacho,
+            "Domiciliario": domiciliario,
+            "Unidades": total_unidades,
+            "Valor": valor_total,
+            "Medio Pago": metodo_pago,
+            "Estado": estado,
+            "Usuario": usuario,
+            "Usuario Creación": usuario_creacion,
+            "Usuario Empaque": usuario_empaque or (usuario if estado in ("EN_RUTA", "ENTREGADO", "DEVUELTO") else ""),
+            "Jornada": jornada,
+            "Fecha Entrega": fecha_entrega,
+        }
+        fila = [valores_por_col.get(h, "") for h in headers]
+
+        # Intentar actualizar en sitio si la factura ya existe en la hoja
+        updated = False
+        if "Factura" in headers:
+            col_fac_idx = headers.index("Factura") + 1
+            col_vals = ws.col_values(col_fac_idx)
+            for idx in range(len(col_vals) - 1, 0, -1):
+                if str(col_vals[idx]).strip().upper() == str(numero_factura).strip().upper():
+                    row_num = idx + 1
+                    end_col_letter = gspread.utils.rowcol_to_a1(row_num, len(headers))
+                    ws.update(f"A{row_num}:{end_col_letter}", [fila], value_input_option="USER_ENTERED")
+                    updated = True
+                    break
+
+        if not updated:
+            ws.append_row(fila, value_input_option="USER_ENTERED")
+
+        return True, f"Factura {numero_factura} sincronizada con Google Sheets ({estado})."
     except Exception as e:
         return False, f"Error al sincronizar factura: {str(e)}"
 
@@ -154,6 +232,53 @@ def sincronizar_devolucion_a_sheets(
         return True, f"Devolución de {numero_factura} sincronizada con Google Sheets."
     except Exception as e:
         return False, f"Error al sincronizar devolución: {str(e)}"
+
+
+def sincronizar_novedad_a_sheets(
+    domiciliario: str,
+    jornada: str,
+    numero_factura: str,
+    cliente: str,
+    direccion: str,
+    telefono: str,
+    tipo_novedad: str,
+    detalle: str = "",
+    minutos_transcurridos: int = 0,
+    fecha_hora: str = "",
+    fecha_dia: str = "",
+) -> Tuple[bool, str]:
+    """Sincroniza una novedad en ruta con Google Sheets."""
+    spreadsheet, err = get_spreadsheet_client()
+    if err or spreadsheet is None:
+        return False, err or "Google Sheets no disponible."
+
+    try:
+        headers_nov = [
+            "Fecha_Hora", "Fecha_Dia", "Domiciliario", "Jornada", "Factura",
+            "Cliente", "Direccion", "Telefono", "Tipo_Novedad", "Detalle", "Minutos_Ruta",
+        ]
+        ws = _obtener_o_crear_hoja(spreadsheet, "Novedades_Ruta", headers_nov)
+        ahora_full = fecha_hora or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        ahora_dia = fecha_dia or ahora_full[:10]
+        ws.append_row(
+            [
+                ahora_full,
+                ahora_dia,
+                domiciliario,
+                jornada,
+                numero_factura,
+                cliente,
+                direccion,
+                telefono,
+                tipo_novedad,
+                detalle,
+                minutos_transcurridos,
+            ],
+            value_input_option="USER_ENTERED",
+        )
+        return True, f"Novedad de {numero_factura} sincronizada con Google Sheets."
+    except Exception as e:
+        return False, f"Error al sincronizar novedad: {str(e)}"
 
 
 def sincronizar_liquidacion_a_sheets(
@@ -199,7 +324,15 @@ def sincronizar_todo_a_sheets() -> Tuple[bool, str, Dict[str, int]]:
         return False, f"Modo local activo: {err}", {"pedidos": 0, "devoluciones": 0, "inventario": 0}
 
     conn = get_connection()
-    stats = {"pedidos": 0, "devoluciones": 0, "inventario": 0, "productos": 0, "clientes": 0}
+    stats: Dict[str, int] = {
+        "pedidos": 0,
+        "devoluciones": 0,
+        "inventario": 0,
+        "productos": 0,
+        "clientes": 0,
+        "novedades_ruta": 0,
+        "liquidaciones": 0,
+    }
 
     try:
         cur = conn.cursor()
@@ -211,10 +344,16 @@ def sincronizar_todo_a_sheets() -> Tuple[bool, str, Dict[str, int]]:
         if cnt_inv == 0 and cnt_ped == 0:
             return False, "Protección activa: SQLite local vacío; se evitó sobrescribir Google Sheets.", stats
 
-        df_prod = pd.read_sql_query(
-            "SELECT sku, COALESCE(codigo_barras, '') as codigo_barras, nombre, COALESCE(categoria, '') as categoria, COALESCE(precio_venta, 0) as precio_venta FROM productos ORDER BY sku ASC",
-            conn,
-        )
+        try:
+            df_prod = pd.read_sql_query(
+                "SELECT sku, COALESCE(codigo_barras, '') as codigo_barras, nombre, COALESCE(categoria, '') as categoria, COALESCE(precio_unitario, 0) as precio_venta FROM productos ORDER BY sku ASC",
+                conn,
+            )
+        except Exception:
+            df_prod = pd.read_sql_query(
+                "SELECT sku, COALESCE(codigo_barras, '') as codigo_barras, nombre, COALESCE(categoria, '') as categoria, 0 as precio_venta FROM productos ORDER BY sku ASC",
+                conn,
+            )
         ws_prod = _obtener_o_crear_hoja(spreadsheet, "Productos", ["SKU", "Codigo_Barras", "Nombre", "Categoria", "Precio_Venta"])
         ws_prod.clear()
         ws_prod.append_row(["SKU", "Codigo_Barras", "Nombre", "Categoria", "Precio_Venta"])
@@ -244,7 +383,7 @@ def sincronizar_todo_a_sheets() -> Tuple[bool, str, Dict[str, int]]:
 
         try:
             df_cli = pd.read_sql_query(
-                "SELECT nombre, COALESCE(direccion, '') as direccion, COALESCE(telefono, '') as telefono, COALESCE(ultima_compra, '') as ultima_compra FROM clientes ORDER BY nombre ASC",
+                "SELECT nombre, COALESCE(direccion, '') as direccion, COALESCE(telefono, '') as telefono, COALESCE(fecha_registro, '') as ultima_compra FROM clientes ORDER BY nombre ASC",
                 conn,
             )
             ws_cli = _obtener_o_crear_hoja(spreadsheet, "Clientes", ["Nombre", "Direccion", "Telefono", "Ultima_Compra"])
@@ -262,14 +401,15 @@ def sincronizar_todo_a_sheets() -> Tuple[bool, str, Dict[str, int]]:
                       COALESCE(domiciliario, '') as domiciliario, total_unidades, valor_total,
                       COALESCE(metodo_pago, '') as metodo_pago, estado,
                       COALESCE(usuario_creacion, '') as usuario_creacion,
-                      COALESCE(usuario_empaque, '') as usuario_empaque
+                      COALESCE(usuario_empaque, '') as usuario_empaque,
+                      COALESCE(jornada, 'AM') as jornada,
+                      COALESCE(fecha_entrega, '') as fecha_entrega
                FROM pedidos ORDER BY fecha_creacion DESC""",
             conn,
         )
-        headers_ped = ["Fecha", "Factura", "Cliente", "Direccion", "Telefono", "Despacho", "Domiciliario", "Unidades", "Valor", "Medio Pago", "Estado", "Usuario Creación", "Usuario Empaque"]
-        ws_ped = _obtener_o_crear_hoja(spreadsheet, "Facturas", headers_ped)
+        ws_ped = _obtener_o_crear_hoja(spreadsheet, "Facturas", FACTURAS_HEADERS)
         ws_ped.clear()
-        ws_ped.append_row(headers_ped)
+        ws_ped.append_row(FACTURAS_HEADERS)
         if not df_ped.empty:
             ws_ped.append_rows(_limpiar_filas_df(df_ped), value_input_option="USER_ENTERED")
         stats["pedidos"] = len(df_ped)
@@ -288,6 +428,53 @@ def sincronizar_todo_a_sheets() -> Tuple[bool, str, Dict[str, int]]:
             ws_dev.append_rows(_limpiar_filas_df(df_dev), value_input_option="USER_ENTERED")
         stats["devoluciones"] = len(df_dev)
 
+        try:
+            df_nov = pd.read_sql_query(
+                """
+                SELECT fecha_hora, fecha_dia, domiciliario, jornada, numero_factura,
+                       cliente, COALESCE(direccion, '') as direccion, COALESCE(telefono, '') as telefono,
+                       tipo_novedad, COALESCE(detalle, '') as detalle,
+                       COALESCE(minutos_transcurridos, 0) as minutos_transcurridos
+                FROM novedades_ruta
+                ORDER BY id DESC
+                """,
+                conn,
+            )
+            headers_nov = [
+                "Fecha_Hora", "Fecha_Dia", "Domiciliario", "Jornada", "Factura",
+                "Cliente", "Direccion", "Telefono", "Tipo_Novedad", "Detalle", "Minutos_Ruta",
+            ]
+            ws_nov = _obtener_o_crear_hoja(spreadsheet, "Novedades_Ruta", headers_nov)
+            ws_nov.clear()
+            ws_nov.append_row(headers_nov)
+            if not df_nov.empty:
+                ws_nov.append_rows(_limpiar_filas_df(df_nov), value_input_option="USER_ENTERED")
+            stats["novedades_ruta"] = len(df_nov)
+        except Exception:
+            pass
+
+        try:
+            df_liq = pd.read_sql_query(
+                """SELECT fecha_hora, fecha, jornada, domiciliario, total_pedidos,
+                          pedidos_entregados, pedidos_devueltos, total_recaudado,
+                          total_esperado, diferencia, usuario_cierre
+                   FROM liquidaciones_caja ORDER BY id DESC""",
+                conn,
+            )
+            headers_liq = [
+                "Fecha Registro", "Fecha Operativa", "Jornada", "Domiciliario",
+                "Despachados", "Entregados", "Devueltos", "Recaudado",
+                "Esperado", "Diferencia", "Usuario Cierre",
+            ]
+            ws_liq = _obtener_o_crear_hoja(spreadsheet, "Liquidaciones", headers_liq)
+            ws_liq.clear()
+            ws_liq.append_row(headers_liq)
+            if not df_liq.empty:
+                ws_liq.append_rows(_limpiar_filas_df(df_liq), value_input_option="USER_ENTERED")
+            stats["liquidaciones"] = len(df_liq)
+        except Exception:
+            pass
+
         return True, "✅ Sincronización completa con Google Sheets exitosa.", stats
 
     except Exception as e:
@@ -297,16 +484,21 @@ def sincronizar_todo_a_sheets() -> Tuple[bool, str, Dict[str, int]]:
 
 
 def restaurar_desde_sheets_si_vacio() -> Tuple[bool, str]:
-    """Restaura automáticamente datos desde Google Sheets si SQLite local arrancó vacío."""
+    """
+    Restaura automáticamente registros operativos desde Google Sheets si las tablas locales
+    correspondientes (pedidos, inventario, devoluciones, novedades_ruta, liquidaciones_caja)
+    arrancaron vacías, evitando duplicar datos.
+    """
     conn = get_connection()
     try:
         cur = conn.cursor()
-        cur.execute("SELECT COUNT(*) FROM pedidos")
-        total_pedidos = cur.fetchone()[0]
-        cur.execute("SELECT COUNT(*) FROM inventario")
-        total_inv = cur.fetchone()[0]
+        total_pedidos = cur.execute("SELECT COUNT(*) FROM pedidos").fetchone()[0]
+        total_inv = cur.execute("SELECT COUNT(*) FROM inventario").fetchone()[0]
+        total_dev = cur.execute("SELECT COUNT(*) FROM devoluciones").fetchone()[0]
+        total_nov = cur.execute("SELECT COUNT(*) FROM novedades_ruta").fetchone()[0]
+        total_liq = cur.execute("SELECT COUNT(*) FROM liquidaciones_caja").fetchone()[0]
 
-        if total_pedidos > 0 or total_inv > 0:
+        if total_pedidos > 0 and total_inv > 0:
             return False, "Base local con datos operativos activos; no requiere restauración."
     finally:
         conn.close()
@@ -316,123 +508,240 @@ def restaurar_desde_sheets_si_vacio() -> Tuple[bool, str]:
         return False, f"Sin conexión a Google Sheets para restaurar: {err}"
 
     conn = get_connection()
-    restaurados = {"productos": 0, "inventario": 0, "clientes": 0, "facturas": 0, "devoluciones": 0}
+    restaurados = {
+        "productos": 0,
+        "inventario": 0,
+        "clientes": 0,
+        "facturas": 0,
+        "devoluciones": 0,
+        "novedades_ruta": 0,
+        "liquidaciones": 0,
+    }
     try:
         cur = conn.cursor()
 
-        try:
-            for r in spreadsheet.worksheet("Productos").get_all_records():
-                sku = str(r.get("SKU", "")).strip()
-                if sku:
-                    cur.execute(
-                        """INSERT OR IGNORE INTO productos (sku, codigo_barras, nombre, categoria, precio_venta)
-                           VALUES (?, ?, ?, ?, ?)""",
-                        (
-                            sku,
-                            str(r.get("Codigo_Barras", "")).strip(),
-                            str(r.get("Nombre", "")).strip(),
-                            str(r.get("Categoria", "")).strip(),
-                            float(r.get("Precio_Venta") or 0),
-                        ),
-                    )
-                    restaurados["productos"] += 1
-        except Exception:
-            pass
+        # 1. Productos & Inventario solo si inventario local está vacío
+        if total_inv == 0:
+            try:
+                for r in spreadsheet.worksheet("Productos").get_all_records():
+                    sku = str(r.get("SKU", "")).strip()
+                    if sku:
+                        cur.execute(
+                            """INSERT OR IGNORE INTO productos (sku, codigo_barras, nombre, categoria, precio_unitario)
+                               VALUES (?, ?, ?, ?, ?)""",
+                            (
+                                sku,
+                                str(r.get("Codigo_Barras", "")).strip() or sku,
+                                str(r.get("Nombre", "")).strip() or sku,
+                                str(r.get("Categoria", "Medicamentos")).strip() or "Medicamentos",
+                                float(r.get("Precio_Venta") or 0),
+                            ),
+                        )
+                        restaurados["productos"] += 1
+            except Exception:
+                pass
 
-        try:
-            for r in spreadsheet.worksheet("Inventario_Actual").get_all_records():
-                sku = str(r.get("SKU", "")).strip()
-                if sku:
-                    cur.execute(
-                        """INSERT OR IGNORE INTO inventario (sku, ubicacion_qr, lote, fecha_vencimiento, cantidad, cantidad_reservada)
-                           VALUES (?, ?, ?, ?, ?, ?)""",
-                        (
-                            sku,
-                            str(r.get("Ubicación", "BODEGA")).strip() or "BODEGA",
-                            str(r.get("Lote", "SIN-LOTE")).strip() or "SIN-LOTE",
-                            str(r.get("Vencimiento", "")).strip() or None,
-                            int(float(r.get("Cantidad") or 0)),
-                            int(float(r.get("Reservado") or 0)),
-                        ),
-                    )
-                    restaurados["inventario"] += 1
-        except Exception:
-            pass
+            try:
+                for r in spreadsheet.worksheet("Inventario_Actual").get_all_records():
+                    sku = str(r.get("SKU", "")).strip()
+                    if sku:
+                        ubic = str(r.get("Ubicación", r.get("Ubicacion", "LOC-A01-N1"))).strip() or "LOC-A01-N1"
+                        cur.execute(
+                            """INSERT OR IGNORE INTO ubicaciones (codigo_qr, zona, pasillo, nivel, descripcion)
+                               VALUES (?, 'Bodega', 'P1', 'N1', 'Ubicación restaurada')""",
+                            (ubic,),
+                        )
+                        cur.execute(
+                            """INSERT OR IGNORE INTO inventario (sku, ubicacion_qr, lote, fecha_vencimiento, cantidad, cantidad_reservada)
+                               VALUES (?, ?, ?, ?, ?, ?)""",
+                            (
+                                sku,
+                                ubic,
+                                str(r.get("Lote", "SIN-LOTE")).strip() or "SIN-LOTE",
+                                str(r.get("Vencimiento", "")).strip() or None,
+                                int(float(r.get("Cantidad") or 0)),
+                                int(float(r.get("Reservado") or 0)),
+                            ),
+                        )
+                        restaurados["inventario"] += 1
+            except Exception:
+                pass
 
+        # 2. Clientes (INSERT OR IGNORE evita duplicados)
         try:
             for r in spreadsheet.worksheet("Clientes").get_all_records():
                 nombre = str(r.get("Nombre", "")).strip()
                 if nombre:
                     cur.execute(
-                        """INSERT OR IGNORE INTO clientes (nombre, direccion, telefono, ultima_compra)
+                        """INSERT OR IGNORE INTO clientes (nombre, direccion, telefono, fecha_registro)
                            VALUES (?, ?, ?, ?)""",
                         (
                             nombre,
                             str(r.get("Direccion", "")).strip(),
                             str(r.get("Telefono", "")).strip(),
-                            str(r.get("Ultima_Compra", "")).strip(),
+                            str(r.get("Ultima_Compra", "")).strip() or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                         ),
                     )
                     restaurados["clientes"] += 1
         except Exception:
             pass
 
-        try:
-            for r in spreadsheet.worksheet("Facturas").get_all_records():
-                num_fac = str(r.get("Factura", "")).strip()
-                if num_fac:
+        # 3. Facturas / Pedidos solo si la tabla pedidos está vacía
+        if total_pedidos == 0:
+            try:
+                for r in spreadsheet.worksheet("Facturas").get_all_records():
+                    num_fac = str(r.get("Factura", "")).strip().upper()
+                    if not num_fac:
+                        continue
                     domi = str(r.get("Domiciliario", "")).strip()
-                    if domi:
-                        cur.execute("INSERT OR IGNORE INTO domiciliarios (nombre, activo) VALUES (?, 1)", (domi,))
+                    if domi and domi not in ("Carlos Moto 1", "Juan Moto 2", "Andrea Furgón 1", "Pedro Moto 3"):
+                        cur.execute(
+                            "INSERT OR IGNORE INTO domiciliarios (nombre, telefono, vehiculo, activo) VALUES (?, '', 'Moto', 1)",
+                            (domi,),
+                        )
+                    fecha_c = str(r.get("Fecha", "")).strip() or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    cliente_r = str(r.get("Cliente", "")).strip() or "Cliente sin dato"
+                    dir_r = str(r.get("Direccion", "")).strip()
+                    tel_r = str(r.get("Telefono", "")).strip()
+                    despacho_r = str(r.get("Despacho", "")).strip() or "Despacho 1"
+                    try:
+                        uds_r = int(float(r.get("Unidades") or 0))
+                    except Exception:
+                        uds_r = 0
+                    try:
+                        val_r = float(str(r.get("Valor") or 0).replace("$", "").replace(",", ""))
+                    except Exception:
+                        val_r = 0.0
+                    pago_r = str(r.get("Medio Pago", "EFECTIVO")).strip() or "EFECTIVO"
+                    estado_r = str(r.get("Estado", "FACTURADO")).strip().upper() or "FACTURADO"
+                    usr_c = str(r.get("Usuario Creación", r.get("Usuario", ""))).strip()
+                    usr_e = str(r.get("Usuario Empaque", "")).strip()
+                    jor_r = str(r.get("Jornada", "AM")).strip().upper() or "AM"
+                    fecha_ent_r = str(r.get("Fecha Entrega", "")).strip() or None
+
                     cur.execute(
-                        """INSERT OR IGNORE INTO pedidos
+                        """INSERT INTO pedidos
                            (fecha_creacion, numero_factura, cliente, direccion, telefono, oleada, domiciliario,
-                            total_unidades, valor_total, metodo_pago, estado, usuario_creacion, usuario_empaque)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            total_unidades, valor_total, metodo_pago, estado, usuario_creacion, usuario_empaque,
+                            jornada, fecha_entrega)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(numero_factura) DO UPDATE SET
+                               estado = excluded.estado,
+                               domiciliario = CASE WHEN excluded.domiciliario != '' THEN excluded.domiciliario ELSE pedidos.domiciliario END,
+                               usuario_empaque = CASE WHEN excluded.usuario_empaque != '' THEN excluded.usuario_empaque ELSE pedidos.usuario_empaque END,
+                               fecha_entrega = COALESCE(excluded.fecha_entrega, pedidos.fecha_entrega)""",
                         (
-                            str(r.get("Fecha", "")).strip() or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            fecha_c,
                             num_fac,
-                            str(r.get("Cliente", "")).strip(),
-                            str(r.get("Direccion", "")).strip(),
-                            str(r.get("Telefono", "")).strip(),
-                            str(r.get("Despacho", "")).strip(),
+                            cliente_r,
+                            dir_r,
+                            tel_r,
+                            despacho_r,
                             domi,
-                            int(float(r.get("Unidades") or 0)),
-                            float(r.get("Valor") or 0),
-                            str(r.get("Medio Pago", "")).strip(),
-                            str(r.get("Estado", "PENDIENTE_PICKING")).strip(),
-                            str(r.get("Usuario Creación", r.get("Usuario", ""))).strip(),
-                            str(r.get("Usuario Empaque", "")).strip(),
+                            uds_r,
+                            val_r,
+                            pago_r,
+                            estado_r,
+                            usr_c,
+                            usr_e,
+                            jor_r,
+                            fecha_ent_r,
                         ),
                     )
                     restaurados["facturas"] += 1
-        except Exception:
-            pass
+            except Exception:
+                pass
 
-        try:
-            for r in spreadsheet.worksheet("Devoluciones").get_all_records():
-                num_fac = str(r.get("Factura", "")).strip()
-                sku = str(r.get("SKU", "")).strip()
-                if num_fac and sku:
-                    cur.execute(
-                        """INSERT INTO devoluciones
-                           (fecha_devolucion, numero_factura, sku, lote, cantidad, motivo, domiciliario, estado, usuario_revision)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (
-                            str(r.get("Fecha", "")).strip() or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                            num_fac,
-                            sku,
-                            str(r.get("Lote", "")).strip(),
-                            int(float(r.get("Cantidad") or 0)),
-                            str(r.get("Motivo", "")).strip(),
-                            str(r.get("Domiciliario", "")).strip(),
-                            str(r.get("Estado", "EN_REVISION")).strip(),
-                            str(r.get("Usuario Revisión", "")).strip(),
-                        ),
-                    )
-                    restaurados["devoluciones"] += 1
-        except Exception:
-            pass
+        # 4. Devoluciones solo si está vacía
+        if total_dev == 0:
+            try:
+                for r in spreadsheet.worksheet("Devoluciones").get_all_records():
+                    num_fac = str(r.get("Factura", "")).strip().upper()
+                    sku = str(r.get("SKU", "")).strip()
+                    if num_fac and sku:
+                        cur.execute(
+                            """INSERT INTO devoluciones
+                               (fecha_devolucion, numero_factura, sku, lote, cantidad, motivo, domiciliario, estado, usuario_revision)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (
+                                str(r.get("Fecha", "")).strip() or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                num_fac,
+                                sku,
+                                str(r.get("Lote", "SIN-LOTE")).strip() or "SIN-LOTE",
+                                int(float(r.get("Cantidad") or 1)),
+                                str(r.get("Motivo", "Otro")).strip() or "Otro",
+                                str(r.get("Domiciliario", "")).strip(),
+                                str(r.get("Estado", "EN_REVISION")).strip() or "EN_REVISION",
+                                str(r.get("Usuario Revisión", "")).strip(),
+                            ),
+                        )
+                        restaurados["devoluciones"] += 1
+            except Exception:
+                pass
+
+        # 5. Novedades de ruta solo si está vacía
+        if total_nov == 0:
+            try:
+                for r in spreadsheet.worksheet("Novedades_Ruta").get_all_records():
+                    domi_n = str(r.get("Domiciliario", "")).strip()
+                    tipo_n = str(r.get("Tipo_Novedad", "")).strip()
+                    if domi_n and tipo_n:
+                        fh = str(r.get("Fecha_Hora", "")).strip() or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        fd = str(r.get("Fecha_Dia", "")).strip() or fh[:10]
+                        cur.execute(
+                            """INSERT INTO novedades_ruta
+                               (numero_factura, cliente, direccion, telefono, domiciliario, jornada,
+                                tipo_novedad, detalle, minutos_transcurridos, fecha_hora, fecha_dia)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (
+                                str(r.get("Factura", "SIN-FACTURA")).strip() or "SIN-FACTURA",
+                                str(r.get("Cliente", "Cliente sin dato")).strip() or "Cliente sin dato",
+                                str(r.get("Direccion", "")).strip(),
+                                str(r.get("Telefono", "")).strip(),
+                                domi_n,
+                                str(r.get("Jornada", "AM")).strip() or "AM",
+                                tipo_n,
+                                str(r.get("Detalle", "")).strip(),
+                                int(float(r.get("Minutos_Ruta") or 0)),
+                                fh,
+                                fd,
+                            ),
+                        )
+                        restaurados["novedades_ruta"] += 1
+            except Exception:
+                pass
+
+        # 6. Liquidaciones solo si está vacía
+        if total_liq == 0:
+            try:
+                for r in spreadsheet.worksheet("Liquidaciones").get_all_records():
+                    domi_l = str(r.get("Domiciliario", "")).strip()
+                    if domi_l:
+                        cur.execute(
+                            """INSERT INTO liquidaciones_caja
+                               (fecha, jornada, domiciliario, usuario_cierre, total_pedidos,
+                                pedidos_entregados, pedidos_devueltos, efectivo_declarado,
+                                transferencias_declaradas, recibos_caja_declarados,
+                                total_recaudado, total_esperado, diferencia, cuadre_ok, fecha_hora, observaciones)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, 0.0, ?, ?, ?, ?, ?, 'Restaurado desde Sheets')""",
+                            (
+                                str(r.get("Fecha Operativa", "")).strip() or datetime.now().strftime("%Y-%m-%d"),
+                                str(r.get("Jornada", "AM")).strip() or "AM",
+                                domi_l,
+                                str(r.get("Usuario Cierre", "Sistema")).strip() or "Sistema",
+                                int(float(r.get("Despachados") or 0)),
+                                int(float(r.get("Entregados") or 0)),
+                                int(float(r.get("Devueltos") or 0)),
+                                float(r.get("Recaudado") or 0),
+                                float(r.get("Esperado") or 0),
+                                float(r.get("Diferencia") or 0),
+                                1 if abs(float(r.get("Diferencia") or 0)) < 0.01 else 0,
+                                str(r.get("Fecha Registro", "")).strip() or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            ),
+                        )
+                        restaurados["liquidaciones"] += 1
+            except Exception:
+                pass
 
         conn.commit()
         return True, f"Restauración desde Google Sheets completada: {restaurados}"
