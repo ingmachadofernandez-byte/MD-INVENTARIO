@@ -1029,3 +1029,13 @@ def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) 
         st.info("Aún no hay registros de empaque guardados.")
     else:
         st.dataframe(df_emp, use_container_width=True, hide_index=True)
+
+
+def normalizar_clave_estacion(clave: str) -> str:
+    val = (clave or "").strip().upper()
+    alias = {
+        "SUPERVISION": "SUPERVISION_GENERAL",
+        "SUPERVISOR": "SUPERVISION_GENERAL",
+        "ADMIN": "SUPERVISION_GENERAL",
+    }
+    return alias.get(val, val)
