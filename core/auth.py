@@ -144,6 +144,16 @@ def verificar_credenciales(
     if not target_estacion:
         return False, "Estación no reconocida.", None
 
+    domi_cfg = (
+        USUARIOS_DOMICILIARIOS.get(user_clean.lower())
+        if norm_key in ("RUTA_DOMICILIARIOS", "RUTA")
+        else None
+    )
+    if domi_cfg and pass_clean == domi_cfg["password"]:
+        data_out = dict(target_estacion)
+        data_out["nombre"] = domi_cfg["nombre"]
+        data_out["domiciliario_asignado"] = domi_cfg["domiciliario"]
+        return True, "Acceso concedido.", data_out
     if (
         user_clean.lower() == target_estacion["usuario"].lower()
         and pass_clean == target_estacion["password"]
