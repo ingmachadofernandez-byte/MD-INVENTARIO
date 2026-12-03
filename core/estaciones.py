@@ -784,30 +784,154 @@ def render_estacion_4_cierre(usuario: str, jornada: str, sonido_activo: bool) ->
             st.info("Informe diario listo para consultar.")
 
 def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> None:
-    st.markdown("### 🛵 Ruta y Entregas")
-    st.caption("Seguimiento de pedidos en ruta, confirmación de entrega, devoluciones y novedades.")
+    st.markdown("### 🛵 Ruta Domiciliarios")
+    st.caption("Panel móvil para gestión de entregas en tiempo real y cuadre de ruta.")
 
-    domiciliarios = []
+    conn = get_connection()
     try:
-        domiciliarios = obtener_domiciliarios_ruta() or []
-    except Exception:
-        domiciliarios = []
+        cur = conn.cursor()
+        cur.execute(
+            """SELECT DISTINCT nombre FROM domiciliarios
+               WHERE activo = 1 AND nombre NOT IN ('Carlos Moto 1', 'Juan Moto 2', 'Andrea Furgón 1', 'Pedro Moto 3')
+               UNION
+               SELECT DISTINCT domiciliario FROM pedidos
+               WHERE domiciliario IS NOT NULL AND domiciliario != '' AND domiciliario NOT IN ('Carlos Moto 1', 'Juan Moto 2', 'Andrea Furgón 1', 'Pedro Moto 3')
+               ORDER BY 1 ASC"""
+        )
+        lista_domis = [r[0] for r in cur.fetchall() if r[0]]
+    finally:
+        conn.close()
 
-    opciones_domi = ["Todos", "Fernando", "Jannier", "Domiciliario 3"] + [
-        d for d in domiciliarios if d not in ("Fernando", "Jannier", "Domiciliario 3")
-    ]
-    domi_filtro = st.selectbox("Filtrar por Domiciliario", opciones_domi, index=0)
+    if not lista_domis:
+        st.info("ℹ️ No hay domiciliarios registrados aún. Se registrarán automáticamente al asignar despachos en Facturación y Ruta.")
+        return
 
+    domi_activo = st.selectbox(
+        "Domiciliario Activo",
+        lista_domis,
+        index=0,
+    )
+
+    conn = get_connection()
     try:
-        pedidos_df = obtener_pedidos_ruta(None if domi_filtro == "Todos" else domi_filtro)
-    except Exception:
-        pedidos_df = None
+        pedidos_ruta = pd.read_sql_query(
+            """SELECT numero_factura, cliente, direccion, telefono, estado, oleada as despacho,
+                      total_unidades, valor_total, metodo_pago, motivo_devolucion
+               FROM pedidos
+               WHERE domiciliario = ? AND estado IN ('EN_RUTA', 'ENTREGADO', 'DEVUELTO')
+               ORDER BY
+                  CASE estado
+                     WHEN 'EN_RUTA' THEN 1
+                     WHEN 'ENTREGADO' THEN 2
+                     WHEN 'DEVUELTO' THEN 3
+                     ELSE 4
+                  END,
+                  fecha_creacion ASC""",
+            conn,
+            params=(domi_activo,),
+        )
+    finally:
+        conn.close()
 
-    if pedidos_df is None or (hasattr(pedidos_df, "empty") and pedidos_df.empty):
-        st.info("No hay pedidos activos en ruta para el filtro seleccionado.")
+    total_despachados = len(pedidos_ruta)
+    entregados = len(pedidos_ruta[pedidos_ruta["estado"] == "ENTREGADO"])
+    devueltos = len(pedidos_ruta[pedidos_ruta["estado"] == "DEVUELTO"])
+    pendientes = len(pedidos_ruta[pedidos_ruta["estado"] == "EN_RUTA"])
+
+    col_k1, col_k2, col_k3, col_k4 = st.columns(4)
+    with col_k1:
+        st.metric("Despachados", total_despachados)
+    with col_k2:
+        st.metric("Entregados", entregados)
+    with col_k3:
+        st.metric("Devueltos", devueltos)
+    with col_k4:
+        st.metric("Pendientes", pendientes)
+
+    if total_despachados > 0 and pendientes == 0:
+        st.success("🟢 **¡Ruta Cuadrada!** Despachados = Entregados + Devueltos.")
+
+    st.divider()
+
+    pedidos_en_curso = pedidos_ruta[pedidos_ruta["estado"] == "EN_RUTA"]
+    if pedidos_en_curso.empty:
+        st.info("No tienes entregas pendientes en tu ruta actual.")
     else:
-        st.dataframe(pedidos_df, use_container_width=True, hide_index=True)
+        st.markdown(f"#### 📦 Entregas Pendientes ({len(pedidos_en_curso)})")
 
+        for _, ped in pedidos_en_curso.iterrows():
+            num_fac = ped["numero_factura"]
+            with st.container(border=True):
+                col_info, col_acciones = st.columns([3, 2], vertical_alignment="center")
+
+                with col_info:
+                    st.markdown(f"### **{num_fac}** · {ped['cliente']}")
+                    st.markdown(f"📍 **Dirección:** {ped['direccion'] or 'Sin dirección'}")
+                    if ped["telefono"]:
+                        st.markdown(f"📞 **Teléfono:** [{ped['telefono']}](tel:{ped['telefono']}) | [WhatsApp](https://wa.me/57{ped['telefono']})")
+                    st.markdown(f"💰 **Cobrar:** `${ped['valor_total']:,.0f}` ({ped['metodo_pago']}) | **Paquete:** {ped['total_unidades']} UND | **Despacho:** {ped['despacho']}")
+
+                with col_acciones:
+                    if st.button("✅ Marcar ENTREGADO", key=f"entregado_{num_fac}", type="primary", use_container_width=True):
+                        conn = get_connection()
+                        try:
+                            ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                            conn.execute(
+                                "UPDATE pedidos SET estado = 'ENTREGADO', fecha_entrega = ? WHERE numero_factura = ?",
+                                (ahora, num_fac),
+                            )
+                            conn.commit()
+                            ScanEngine.play_feedback_sound("OK", enabled=sonido_activo)
+                            st.success(f"Factura {num_fac} marcada como ENTREGADA.")
+                            st.rerun()
+                        finally:
+                            conn.close()
+
+                    with st.expander("❌ Marcar DEVUELTO"):
+                        motivo = st.selectbox(
+                            "Motivo de Devolución",
+                            [
+                                "Cliente ausente en domicilio",
+                                "Dirección errada / no existe",
+                                "Cliente no tenía el dinero",
+                                "Rechazado por cliente",
+                                "Avería durante transporte",
+                            ],
+                            key=f"motivo_{num_fac}",
+                        )
+                        if st.button("Confirmar Devolución", key=f"btn_dev_{num_fac}", use_container_width=True):
+                            conn = get_connection()
+                            try:
+                                ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                                conn.execute(
+                                    "UPDATE pedidos SET estado = 'DEVUELTO', motivo_devolucion = ? WHERE numero_factura = ?",
+                                    (motivo, num_fac),
+                                )
+                                cur = conn.cursor()
+                                cur.execute("SELECT sku, lote_recogido, lote_sugerido, cantidad_solicitada FROM pedido_items WHERE numero_factura = ?", (num_fac,))
+                                items_dev = cur.fetchall()
+
+                                for it in items_dev:
+                                    lote_dev = it["lote_recogido"] or it["lote_sugerido"] or "LOT-DEV"
+                                    cur.execute(
+                                        """INSERT INTO devoluciones
+                                           (numero_factura, sku, lote, cantidad, motivo, domiciliario, estado, fecha_devolucion)
+                                           VALUES (?, ?, ?, ?, ?, ?, 'EN_REVISION', ?)""",
+                                        (num_fac, it["sku"], lote_dev, it["cantidad_solicitada"], motivo, domi_activo, ahora),
+                                    )
+                                conn.commit()
+                                ScanEngine.play_feedback_sound("ERROR", enabled=sonido_activo)
+                                st.warning(f"Factura {num_fac} marcada como DEVUELTA. Enviada a la Bandeja de Revisión de Devoluciones.")
+                                st.rerun()
+                            finally:
+                                conn.close()
+
+    pedidos_completos = pedidos_ruta[pedidos_ruta["estado"].isin(["ENTREGADO", "DEVUELTO"])]
+    if not pedidos_completos.empty:
+        with st.expander(f"Historial de Entregas Realizadas Hoy ({len(pedidos_completos)})"):
+            df_hist = pedidos_completos[["numero_factura", "cliente", "estado", "valor_total", "motivo_devolucion"]].copy()
+            df_hist["valor_total"] = df_hist["valor_total"].apply(lambda x: f"${x:,.0f}")
+            st.dataframe(df_hist, use_container_width=True, hide_index=True)
 
 def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) -> None:
     st.markdown("### 📊 Tablero del Supervisor")
