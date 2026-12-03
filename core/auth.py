@@ -71,6 +71,37 @@ CREDENCIALES_ESTACIONES["ESTACION_4"] = CREDENCIALES_ESTACIONES["RECEPCION_CIERR
 CREDENCIALES_ESTACIONES["RUTA"] = CREDENCIALES_ESTACIONES["RUTA_DOMICILIARIOS"]
 
 
+
+USUARIOS_DOMICILIARIOS = {
+    "fernando": {
+        "password": "ruta123",
+        "domiciliario": "Fernando",
+        "nombre": "Ruta · Fernando",
+    },
+    "jannier": {
+        "password": "ruta123",
+        "domiciliario": "Jannier",
+        "nombre": "Ruta · Jannier",
+    },
+    "domiciliario3": {
+        "password": "ruta123",
+        "domiciliario": "Domiciliario 3",
+        "nombre": "Ruta · Domiciliario 3",
+    },
+    "domiciliario 3": {
+        "password": "ruta123",
+        "domiciliario": "Domiciliario 3",
+        "nombre": "Ruta · Domiciliario 3",
+    },
+}
+
+DOMICILIARIO_POR_USUARIO = {
+    "fernando": "Fernando",
+    "jannier": "Jannier",
+    "domiciliario3": "Domiciliario 3",
+    "domiciliario 3": "Domiciliario 3",
+}
+
 def normalizar_clave_estacion(clave: str) -> str:
     """Traduce claves históricas (ESTACION_1, etc.) a las claves semánticas."""
     mapeo = {
