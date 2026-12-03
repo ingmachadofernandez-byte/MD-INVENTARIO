@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from datetime import datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Tuple
 from PIL import Image
@@ -130,7 +131,7 @@ def crear_factura_con_reserva(
         )
 
         # Guardar o actualizar automáticamente el cliente para autocompletado recurrente
-        ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        ahora = datetime.now(ZoneInfo("America/Bogota")).strftime("%Y-%m-%d %H:%M:%S")
         cliente_clean = cliente.strip()
         dir_clean = direccion.strip()
         tel_clean = telefono.strip()
@@ -297,7 +298,7 @@ def confirmar_verificacion_y_despacho(
         ruta_foto = guardar_foto_comprimida(foto_archivo, "EMPAQUE", num_fac)
 
         # 2. Descuento definitivo de stock en inventario
-        ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        ahora = datetime.now(ZoneInfo("America/Bogota")).strftime("%Y-%m-%d %H:%M:%S")
         for it in items:
             sku = it["sku"]
             lote = it["lote_recogido"] or it["lote_sugerido"]
