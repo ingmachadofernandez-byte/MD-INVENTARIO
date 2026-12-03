@@ -10,5 +10,4 @@ data/evidencias/*.jpg
 data/evidencias/*.jpeg
 data/evidencias/*.png
 .streamlit/secrets.toml
-*.json
 *.bak

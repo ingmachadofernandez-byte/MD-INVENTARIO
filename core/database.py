@@ -495,51 +495,51 @@ def obtener_domiciliarios_ruta() -> List[str]:
         conn.close()
 
 
-def obtener_pedidos_ruta(
-    domiciliario: Optional[str] = None,
-    jornada: Optional[str] = None,
-    fecha_dia: Optional[str] = None,
-) -> pd.DataFrame:
-    """Consulta los pedidos activos en ruta para el domiciliario indicado."""
+def obtener_pedidos_ruta(domiciliario: str, jornada: str, fecha_dia: str) -> pd.DataFrame:
+    """Consulta los pedidos asignados al domiciliario activo en la fecha y jornada dadas."""
     conn = get_connection()
     try:
         query = """
-            SELECT
-                numero_factura,
-                cliente,
-                COALESCE(direccion, '') AS direccion,
-                COALESCE(telefono, '') AS telefono,
-                estado,
-                COALESCE(oleada, 'Despacho 1') AS despacho,
-                COALESCE(domiciliario, '') AS domiciliario,
-                COALESCE(jornada, 'AM') AS jornada,
-                fecha_creacion,
-                COALESCE(fecha_entrega, '') AS fecha_entrega,
-                COALESCE(hora_entrega, '') AS hora_entrega,
-                total_unidades,
-                valor_total,
-                COALESCE(metodo_pago, 'EFECTIVO') AS metodo_pago,
-                COALESCE(motivo_devolucion, '') AS motivo_devolucion,
-                COALESCE(novedad_tipo, '') AS novedad_tipo,
-                COALESCE(novedad_detalle, '') AS novedad_detalle
-            FROM pedidos
-            WHERE UPPER(COALESCE(estado, '')) IN ('EN_RUTA', 'EN RUTA', 'RUTA', 'ASIGNADO')
+        SELECT
+            numero_factura,
+            cliente,
+            COALESCE(direccion, '') AS direccion,
+            COALESCE(telefono, '') AS telefono,
+            estado,
+            COALESCE(oleada, 'Despacho 1') AS despacho,
+            COALESCE(domiciliario, '') AS domiciliario,
+            COALESCE(jornada, 'AM') AS jornada,
+            fecha_creacion,
+            COALESCE(fecha_entrega, '') AS fecha_entrega,
+            COALESCE(hora_entrega, '') AS hora_entrega,
+            total_unidades,
+            valor_total,
+            COALESCE(metodo_pago, 'EFECTIVO') AS metodo_pago,
+            COALESCE(motivo_devolucion, '') AS motivo_devolucion,
+            COALESCE(novedad_tipo, '') AS novedad_tipo,
+            COALESCE(novedad_detalle, '') AS novedad_detalle
+        FROM pedidos
+        WHERE domiciliario = ?
+          AND UPPER(COALESCE(jornada, 'AM')) = UPPER(?)
+          AND date(fecha_creacion) = date(?)
+        ORDER BY
+            CASE estado
+                WHEN 'EN_RUTA' THEN 1
+                WHEN 'VERIFICADO' THEN 2
+                WHEN 'PICKED' THEN 3
+                WHEN 'EN_PICKING' THEN 4
+                WHEN 'FACTURADO' THEN 5
+                WHEN 'ENTREGADO' THEN 6
+                WHEN 'DEVUELTO' THEN 7
+                ELSE 8
+            END,
+            fecha_creacion ASC
         """
-        params = []
-        if domiciliario and str(domiciliario).strip().lower() not in ("", "todos", "none"):
-            query += " AND LOWER(TRIM(COALESCE(domiciliario, ''))) = LOWER(TRIM(?))"
-            params.append(str(domiciliario).strip())
-        if jornada and str(jornada).strip().lower() not in ("", "todas", "todos", "none"):
-            query += " AND UPPER(TRIM(COALESCE(jornada, 'AM'))) = UPPER(TRIM(?))"
-            params.append(str(jornada).strip())
-        if fecha_dia and str(fecha_dia).strip().lower() not in ("", "todas", "todos", "none"):
-            query += " AND date(COALESCE(fecha_creacion, CURRENT_TIMESTAMP)) = ?"
-            params.append(str(fecha_dia).strip())
-        query += " ORDER BY fecha_creacion DESC"
-        df = pd.read_sql_query(query, conn, params=params)
-        return df
+        return pd.read_sql_query(query, conn, params=(domiciliario, jornada, fecha_dia))
     finally:
         conn.close()
+
+
 def marcar_pedido_entregado_ruta(numero_factura: str, usuario_entrega: str = "") -> Tuple[bool, str, Optional[Dict[str, Any]]]:
     """Marca un pedido como ENTREGADO registrando fecha/hora real de entrega."""
     conn = get_connection()
@@ -849,6 +849,51 @@ def obtener_domiciliarios_ruta() -> List[str]:
             DOMICILIARIOS_FICTICIOS + DOMICILIARIOS_FICTICIOS,
         ).fetchall()
         return [r[0] for r in rows if r[0]]
+    finally:
+        conn.close()
+
+
+def obtener_pedidos_ruta(domiciliario: str, jornada: str, fecha_dia: str) -> pd.DataFrame:
+    """Consulta los pedidos asignados al domiciliario activo en la fecha y jornada dadas."""
+    conn = get_connection()
+    try:
+        query = """
+        SELECT
+            numero_factura,
+            cliente,
+            COALESCE(direccion, '') AS direccion,
+            COALESCE(telefono, '') AS telefono,
+            estado,
+            COALESCE(oleada, 'Despacho 1') AS despacho,
+            COALESCE(domiciliario, '') AS domiciliario,
+            COALESCE(jornada, 'AM') AS jornada,
+            fecha_creacion,
+            COALESCE(fecha_entrega, '') AS fecha_entrega,
+            COALESCE(hora_entrega, '') AS hora_entrega,
+            total_unidades,
+            valor_total,
+            COALESCE(metodo_pago, 'EFECTIVO') AS metodo_pago,
+            COALESCE(motivo_devolucion, '') AS motivo_devolucion,
+            COALESCE(novedad_tipo, '') AS novedad_tipo,
+            COALESCE(novedad_detalle, '') AS novedad_detalle
+        FROM pedidos
+        WHERE domiciliario = ?
+          AND UPPER(COALESCE(jornada, 'AM')) = UPPER(?)
+          AND date(fecha_creacion) = date(?)
+        ORDER BY
+            CASE estado
+                WHEN 'EN_RUTA' THEN 1
+                WHEN 'VERIFICADO' THEN 2
+                WHEN 'PICKED' THEN 3
+                WHEN 'EN_PICKING' THEN 4
+                WHEN 'FACTURADO' THEN 5
+                WHEN 'ENTREGADO' THEN 6
+                WHEN 'DEVUELTO' THEN 7
+                ELSE 8
+            END,
+            fecha_creacion ASC
+        """
+        return pd.read_sql_query(query, conn, params=(domiciliario, jornada, fecha_dia))
     finally:
         conn.close()
 

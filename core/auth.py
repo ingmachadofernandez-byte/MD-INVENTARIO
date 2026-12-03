@@ -71,37 +71,6 @@ CREDENCIALES_ESTACIONES["ESTACION_4"] = CREDENCIALES_ESTACIONES["RECEPCION_CIERR
 CREDENCIALES_ESTACIONES["RUTA"] = CREDENCIALES_ESTACIONES["RUTA_DOMICILIARIOS"]
 
 
-
-USUARIOS_DOMICILIARIOS = {
-    "fernando": {
-        "password": "ruta123",
-        "domiciliario": "Fernando",
-        "nombre": "Ruta · Fernando",
-    },
-    "jannier": {
-        "password": "ruta123",
-        "domiciliario": "Jannier",
-        "nombre": "Ruta · Jannier",
-    },
-    "domiciliario3": {
-        "password": "ruta123",
-        "domiciliario": "Domiciliario 3",
-        "nombre": "Ruta · Domiciliario 3",
-    },
-    "domiciliario 3": {
-        "password": "ruta123",
-        "domiciliario": "Domiciliario 3",
-        "nombre": "Ruta · Domiciliario 3",
-    },
-}
-
-DOMICILIARIO_POR_USUARIO = {
-    "fernando": "Fernando",
-    "jannier": "Jannier",
-    "domiciliario3": "Domiciliario 3",
-    "domiciliario 3": "Domiciliario 3",
-}
-
 def normalizar_clave_estacion(clave: str) -> str:
     """Traduce claves históricas (ESTACION_1, etc.) a las claves semánticas."""
     mapeo = {
@@ -136,14 +105,6 @@ def verificar_credenciales(
         return True, "Acceso concedido como Administrador.", admin_info
 
     # Verificación de credencial específica de la estación seleccionada
-    _norm_domi = normalizar_clave_estacion(estacion_key) if estacion_key else ""
-    _domi_cfg = USUARIOS_DOMICILIARIOS.get(user_clean.lower()) if _norm_domi in ("RUTA_DOMICILIARIOS", "RUTA") else None
-    if _domi_cfg and password_input == _domi_cfg["password"]:
-        _base_domi = CREDENCIALES_ESTACIONES.get(_norm_domi) or target_estacion or {}
-        _data_domi = dict(_base_domi)
-        _data_domi["nombre"] = _domi_cfg["nombre"]
-        _data_domi["domiciliario_asignado"] = _domi_cfg["domiciliario"]
-        return True, "Acceso concedido.", _data_domi
     target_estacion = CREDENCIALES_ESTACIONES.get(estacion_key)
     if not target_estacion:
         norm_key = normalizar_clave_estacion(estacion_key)
