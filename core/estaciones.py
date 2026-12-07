@@ -666,7 +666,7 @@ def render_estacion_4_cierre(usuario: str, jornada: str, sonido_activo: bool) ->
                 cantidad = st.number_input("Cantidad Recibida (Unidades) *", min_value=1, value=10)
                 ubicacion = st.selectbox(
                     "Ubicación de Destino",
-                    ["LOC-REC-01", "LOC-A01-N1", "LOC-A01-N2", "LOC-B01-N1"],
+                    ["EST-1", "EST 2", "EST-3", "EST 4", "BOD 1", "BOD 2", "CASA DULFAI"],
                     index=0,
                 )
         else:
@@ -681,7 +681,7 @@ def render_estacion_4_cierre(usuario: str, jornada: str, sonido_activo: bool) ->
                 cantidad = st.number_input("Cantidad Recibida (Unidades) *", min_value=1, value=10)
                 ubicacion = st.selectbox(
                     "Ubicación de Destino",
-                    ["LOC-REC-01", "LOC-A01-N1", "LOC-A01-N2", "LOC-B01-N1"],
+                    ["EST-1", "EST 2", "EST-3", "EST 4", "BOD 1", "BOD 2", "CASA DULFAI"],
                     index=0,
                 )
 

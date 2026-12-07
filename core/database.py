@@ -282,14 +282,7 @@ def init_db() -> None:
     # Ubicaciones operativas base
     cursor.executemany(
         "INSERT OR IGNORE INTO ubicaciones (codigo_qr, zona, pasillo, nivel, descripcion) VALUES (?, ?, ?, ?, ?)",
-        [
-            ("LOC-A01-N1", "Zona A", "Pasillo 01", "Nivel 1", "Estantería Principal Baja"),
-            ("LOC-A01-N2", "Zona A", "Pasillo 01", "Nivel 2", "Estantería Principal Media"),
-            ("LOC-B01-N1", "Zona B", "Pasillo 02", "Nivel 1", "Estantería Bodega"),
-            ("LOC-REC-01", "Recepción", "Muelle 1", "Piso", "Bahía de Descargue / Ingreso"),
-            ("LOC-DES-01", "Despacho", "Muelle 2", "Piso", "Bahía de Embalaje y Manifiestos"),
-            ("LOC-DEV-01", "Devoluciones", "Bandeja de Revisión", "Piso", "Bandeja de Inspección Técnica"),
-        ],
+        ["EST-1", "EST 2", "EST-3", "EST 4", "BOD 1", "BOD 2", "CASA DULFAI"],
     )
 
     # Clientes reales preexistentes
