@@ -239,7 +239,10 @@ def init_db() -> None:
     cursor.execute("PRAGMA foreign_keys=OFF")
 
     # Hijos primero → luego padres
-    cursor.execute("DELETE FROM log_escaneos WHERE 1=1")
+    try:
+        cursor.execute("DELETE FROM log_escaneos WHERE 1=1")
+    except sqlite3.OperationalError:
+        pass
     cursor.execute(
         """DELETE FROM movimientos
            WHERE sku IN ('SKU-1001', 'SKU-1002', 'SKU-1003', 'SKU-1004', 'SKU-1005')"""
@@ -282,7 +285,14 @@ def init_db() -> None:
     # Ubicaciones operativas base
     cursor.executemany(
         "INSERT OR IGNORE INTO ubicaciones (codigo_qr, zona, pasillo, nivel, descripcion) VALUES (?, ?, ?, ?, ?)",
-        ["EST-1", "EST 2", "EST-3", "EST 4", "BOD 1", "BOD 2", "CASA DULFAI"],
+        [
+            ("LOC-A01-N1", "Zona A", "Pasillo 01", "Nivel 1", "Estantería Principal Baja"),
+            ("LOC-A01-N2", "Zona A", "Pasillo 01", "Nivel 2", "Estantería Principal Media"),
+            ("LOC-B01-N1", "Zona B", "Pasillo 02", "Nivel 1", "Estantería Bodega"),
+            ("LOC-REC-01", "Recepción", "Muelle 1", "Piso", "Bahía de Descargue / Ingreso"),
+            ("LOC-DES-01", "Despacho", "Muelle 2", "Piso", "Bahía de Embalaje y Manifiestos"),
+            ("LOC-DEV-01", "Devoluciones", "Bandeja de Revisión", "Piso", "Bandeja de Inspección Técnica"),
+        ],
     )
 
     # Clientes reales preexistentes
