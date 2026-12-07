@@ -69,15 +69,10 @@ def render_estacion_1_facturacion(usuario: str, jornada: str, sonido_activo: boo
                     index=0,
                 )
             with col_domi:
-                opciones_domi = ["Fernando", "Jannier", "Domiciliario 3", "➕ [Digitar otro domiciliario...]"]
-                domi_seleccionado = st.selectbox("Domiciliario Asignado *", opciones_domi, index=0)
-                if domi_seleccionado == "➕ [Digitar otro domiciliario...]":
-                    domiciliario_real = st.text_input(
-                        "Escriba el nombre real del domiciliario *",
-                        placeholder="Ej: Lucas",
-                    )
-                else:
-                    domiciliario_real = domi_seleccionado
+                domiciliario_real = st.text_input(
+                    "Domiciliario Asignado *",
+                    placeholder="Ej: Fernando",
+                )
 
             metodo_pago = st.selectbox(
                 "Método de Pago",
@@ -91,8 +86,7 @@ def render_estacion_1_facturacion(usuario: str, jornada: str, sonido_activo: boo
             )
 
         with col_prod:
-            st.markdown("##### 2. Búsqueda y Selección de Productos")
-            busqueda = st.text_input("🔍 Buscar por Código EAN, SKU o Nombre", placeholder="Escribe para filtrar catálogo...")
+            st.markdown("##### 2. Selección de Productos")
 
             conn_cat = get_connection()
             try:
@@ -104,18 +98,9 @@ def render_estacion_1_facturacion(usuario: str, jornada: str, sonido_activo: boo
             finally:
                 conn_cat.close()
 
-            q_busq = (busqueda or "").strip().lower()
-            prods_filtrados = [
-                p for p in catalogo_prods
-                if (not q_busq)
-                or (q_busq in str(p.get("nombre", "")).lower())
-                or (q_busq in str(p.get("sku", "")).lower())
-                or (q_busq in str(p.get("codigo_barras", "")).lower())
-            ]
-
             prod_opciones = {
                 f"{p['sku']} - {p['nombre']} (${float(p.get('precio_unitario') or 0):,.0f})": p
-                for p in prods_filtrados
+                for p in catalogo_prods
             }
 
             if prod_opciones:
