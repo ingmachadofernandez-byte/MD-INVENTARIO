@@ -333,7 +333,7 @@ def init_db() -> None:
         )
     """)
 
-    for nom in ("Fernando", "Jannier", "Domiciliario 3"):
+    for nom in ("Domiciliario 1", "Domiciliario 2", "Domiciliario 3", "Domiciliario 4"):
         try:
             cursor.execute(
                 "INSERT OR IGNORE INTO domiciliarios (nombre, telefono, vehiculo, activo) VALUES (?, '', 'Moto', 1)",
@@ -454,8 +454,51 @@ def cargar_inventario_real(conn: sqlite3.Connection) -> None:
 # ==============================================================================
 # FUNCIONES MODULARES PARA RUTA DOMICILIARIOS
 # ==============================================================================
-DOMICILIARIOS_BASE = ("Fernando", "Jannier", "Domiciliario 3")
+DOMICILIARIOS_BASE = ("Domiciliario 1", "Domiciliario 2", "Domiciliario 3", "Domiciliario 4")
 DOMICILIARIOS_FICTICIOS = ("Carlos Moto 1", "Juan Moto 2", "Andrea Furgón 1", "Pedro Moto 3")
+
+_LEGACY_DOMI_ALIAS = {
+    "DOMICILIARIO 1": "Domiciliario 1",
+    "DOMICILIARIO1": "Domiciliario 1",
+    "DOMI 1": "Domiciliario 1",
+    "FERNANDO": "Domiciliario 1",
+    "DOMICILIARIO 2": "Domiciliario 2",
+    "DOMICILIARIO2": "Domiciliario 2",
+    "DOMI 2": "Domiciliario 2",
+    "JANNIER": "Domiciliario 2",
+    "DOMICILIARIO 3": "Domiciliario 3",
+    "DOMICILIARIO3": "Domiciliario 3",
+    "DOMI 3": "Domiciliario 3",
+    "DAVID": "Domiciliario 3",
+    "DOMICILIARIO 4": "Domiciliario 4",
+    "DOMICILIARIO4": "Domiciliario 4",
+    "DOMI 4": "Domiciliario 4",
+    "LUCAS": "Domiciliario 4",
+}
+
+_ALIASES_POR_PERFIL = {
+    "Domiciliario 1": ("DOMICILIARIO 1", "DOMICILIARIO1", "DOMI 1", "FERNANDO"),
+    "Domiciliario 2": ("DOMICILIARIO 2", "DOMICILIARIO2", "DOMI 2", "JANNIER"),
+    "Domiciliario 3": ("DOMICILIARIO 3", "DOMICILIARIO3", "DOMI 3", "DAVID"),
+    "Domiciliario 4": ("DOMICILIARIO 4", "DOMICILIARIO4", "DOMI 4", "LUCAS"),
+}
+
+
+def normalizar_nombre_domiciliario(nombre: Optional[str]) -> str:
+    """Normaliza espacios/mayúsculas y mapea nombres históricos al perfil estándar Domiciliario 1..4."""
+    clean = " ".join(str(nombre or "").strip().upper().split())
+    if not clean:
+        return "Sin asignar"
+    return _LEGACY_DOMI_ALIAS.get(clean, " ".join(str(nombre or "").strip().split()))
+
+
+def obtener_aliases_domiciliario(domiciliario: str) -> Tuple[str, ...]:
+    """Retorna los valores TRIM(UPPER(...)) equivalentes para un perfil de domiciliario."""
+    norm = normalizar_nombre_domiciliario(domiciliario)
+    if norm in _ALIASES_POR_PERFIL:
+        return _ALIASES_POR_PERFIL[norm]
+    up = " ".join(str(domiciliario or "").strip().upper().split())
+    return (up,) if up else ("",)
 
 
 def contar_pedidos_locales() -> int:
@@ -469,8 +512,8 @@ def contar_pedidos_locales() -> int:
 
 def obtener_domiciliarios_ruta() -> List[str]:
     """
-    Garantiza que existan al menos Fernando, Jannier y Domiciliario 3 en `domiciliarios`
-    y retorna la lista de domiciliarios activos reales sin nombres ficticios.
+    Garantiza que existan Domiciliario 1, Domiciliario 2, Domiciliario 3 y Domiciliario 4
+    en `domiciliarios` y retorna la lista estandarizada sin nombres propios.
     """
     conn = get_connection()
     try:
@@ -481,19 +524,7 @@ def obtener_domiciliarios_ruta() -> List[str]:
                 (nom,),
             )
         conn.commit()
-
-        placeholders = ",".join("?" for _ in DOMICILIARIOS_FICTICIOS)
-        rows = cur.execute(
-            f"""SELECT DISTINCT nombre FROM domiciliarios
-                WHERE activo = 1 AND nombre NOT IN ({placeholders})
-                UNION
-                SELECT DISTINCT domiciliario FROM pedidos
-                WHERE domiciliario IS NOT NULL AND domiciliario != ''
-                  AND domiciliario NOT IN ({placeholders})
-                ORDER BY 1 ASC""",
-            DOMICILIARIOS_FICTICIOS + DOMICILIARIOS_FICTICIOS,
-        ).fetchall()
-        return [r[0] for r in rows if r[0]]
+        return list(DOMICILIARIOS_BASE)
     finally:
         conn.close()
 
@@ -812,8 +843,51 @@ def guardar_liquidacion_turno_ruta(
 # ==============================================================================
 # FUNCIONES MODULARES PARA RUTA DOMICILIARIOS
 # ==============================================================================
-DOMICILIARIOS_BASE = ("Fernando", "Jannier", "Domiciliario 3")
+DOMICILIARIOS_BASE = ("Domiciliario 1", "Domiciliario 2", "Domiciliario 3", "Domiciliario 4")
 DOMICILIARIOS_FICTICIOS = ("Carlos Moto 1", "Juan Moto 2", "Andrea Furgón 1", "Pedro Moto 3")
+
+_LEGACY_DOMI_ALIAS = {
+    "DOMICILIARIO 1": "Domiciliario 1",
+    "DOMICILIARIO1": "Domiciliario 1",
+    "DOMI 1": "Domiciliario 1",
+    "FERNANDO": "Domiciliario 1",
+    "DOMICILIARIO 2": "Domiciliario 2",
+    "DOMICILIARIO2": "Domiciliario 2",
+    "DOMI 2": "Domiciliario 2",
+    "JANNIER": "Domiciliario 2",
+    "DOMICILIARIO 3": "Domiciliario 3",
+    "DOMICILIARIO3": "Domiciliario 3",
+    "DOMI 3": "Domiciliario 3",
+    "DAVID": "Domiciliario 3",
+    "DOMICILIARIO 4": "Domiciliario 4",
+    "DOMICILIARIO4": "Domiciliario 4",
+    "DOMI 4": "Domiciliario 4",
+    "LUCAS": "Domiciliario 4",
+}
+
+_ALIASES_POR_PERFIL = {
+    "Domiciliario 1": ("DOMICILIARIO 1", "DOMICILIARIO1", "DOMI 1", "FERNANDO"),
+    "Domiciliario 2": ("DOMICILIARIO 2", "DOMICILIARIO2", "DOMI 2", "JANNIER"),
+    "Domiciliario 3": ("DOMICILIARIO 3", "DOMICILIARIO3", "DOMI 3", "DAVID"),
+    "Domiciliario 4": ("DOMICILIARIO 4", "DOMICILIARIO4", "DOMI 4", "LUCAS"),
+}
+
+
+def normalizar_nombre_domiciliario(nombre: Optional[str]) -> str:
+    """Normaliza espacios/mayúsculas y mapea nombres históricos al perfil estándar Domiciliario 1..4."""
+    clean = " ".join(str(nombre or "").strip().upper().split())
+    if not clean:
+        return "Sin asignar"
+    return _LEGACY_DOMI_ALIAS.get(clean, " ".join(str(nombre or "").strip().split()))
+
+
+def obtener_aliases_domiciliario(domiciliario: str) -> Tuple[str, ...]:
+    """Retorna los valores TRIM(UPPER(...)) equivalentes para un perfil de domiciliario."""
+    norm = normalizar_nombre_domiciliario(domiciliario)
+    if norm in _ALIASES_POR_PERFIL:
+        return _ALIASES_POR_PERFIL[norm]
+    up = " ".join(str(domiciliario or "").strip().upper().split())
+    return (up,) if up else ("",)
 
 
 def contar_pedidos_locales() -> int:
@@ -827,8 +901,8 @@ def contar_pedidos_locales() -> int:
 
 def obtener_domiciliarios_ruta() -> List[str]:
     """
-    Garantiza que existan al menos Fernando, Jannier y Domiciliario 3 en `domiciliarios`
-    y retorna la lista de domiciliarios activos reales sin nombres ficticios.
+    Garantiza que existan Domiciliario 1, Domiciliario 2, Domiciliario 3 y Domiciliario 4
+    en `domiciliarios` y retorna la lista estandarizada sin nombres propios.
     """
     conn = get_connection()
     try:
@@ -839,19 +913,7 @@ def obtener_domiciliarios_ruta() -> List[str]:
                 (nom,),
             )
         conn.commit()
-
-        placeholders = ",".join("?" for _ in DOMICILIARIOS_FICTICIOS)
-        rows = cur.execute(
-            f"""SELECT DISTINCT nombre FROM domiciliarios
-                WHERE activo = 1 AND nombre NOT IN ({placeholders})
-                UNION
-                SELECT DISTINCT domiciliario FROM pedidos
-                WHERE domiciliario IS NOT NULL AND domiciliario != ''
-                  AND domiciliario NOT IN ({placeholders})
-                ORDER BY 1 ASC""",
-            DOMICILIARIOS_FICTICIOS + DOMICILIARIOS_FICTICIOS,
-        ).fetchall()
-        return [r[0] for r in rows if r[0]]
+        return list(DOMICILIARIOS_BASE)
     finally:
         conn.close()
 

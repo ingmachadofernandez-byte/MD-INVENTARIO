@@ -10,6 +10,9 @@ import streamlit as st
 from core.database import (
     get_connection,
     EVIDENCIAS_DIR,
+    DOMICILIARIOS_BASE,
+    normalizar_nombre_domiciliario,
+    obtener_aliases_domiciliario,
     contar_pedidos_locales,
     obtener_domiciliarios_ruta,
     obtener_pedidos_ruta,
@@ -69,9 +72,11 @@ def render_estacion_1_facturacion(usuario: str, jornada: str, sonido_activo: boo
                     index=0,
                 )
             with col_domi:
-                domiciliario_real = st.text_input(
+                domiciliario_real = st.selectbox(
                     "Domiciliario Asignado *",
-                    placeholder="Ej: Fernando",
+                    list(DOMICILIARIOS_BASE),
+                    index=0,
+                    key="fac_domi_estandar",
                 )
 
             metodo_pago = st.selectbox(
@@ -768,6 +773,57 @@ def render_estacion_4_cierre(usuario: str, jornada: str, sonido_activo: bool) ->
         except Exception:
             st.info("Informe diario listo para consultar.")
 
+
+def _extraer_texto_factura_ocr(imagen_bytes: bytes) -> dict:
+    """Preprocesa la foto con PIL e intenta OCR si pytesseract está disponible; nunca falla."""
+    res = {"texto_crudo": "", "numero_factura": "", "valor_total": 0.0, "ocr_activo": False}
+    if not imagen_bytes:
+        return res
+    try:
+        import io, re
+        from PIL import Image, ImageOps
+        img = Image.open(io.BytesIO(imagen_bytes))
+        img_gris = ImageOps.grayscale(img)
+        try:
+            import pytesseract
+            txt = pytesseract.image_to_string(img_gris) or ""
+            res["ocr_activo"] = True
+            res["texto_crudo"] = txt.strip()
+            m_fac = re.search(r"(?:FAC|FACTURA|N[°O]?\.?\s*)[:\-\s#]*([A-Z0-9\-]{3,18})", txt.upper())
+            if m_fac:
+                res["numero_factura"] = m_fac.group(1).strip()
+            nums = re.findall(r"\$?\s*([0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]{4,9})", txt)
+            vals = []
+            for n in nums:
+                limpio = n.replace(".", "").replace(",", "")
+                try:
+                    v = float(limpio)
+                    if v >= 1000:
+                        vals.append(v)
+                except ValueError:
+                    pass
+            if vals:
+                res["valor_total"] = max(vals)
+        except Exception:
+            res["ocr_activo"] = False
+    except Exception:
+        pass
+    return res
+
+
+def _generar_excel_cuadre_domi(df_detalle, df_resumen) -> bytes:
+    """Genera un archivo .xlsx en memoria con openpyxl (o respaldo CSV UTF-8 si hiciera falta)."""
+    import io
+    buf = io.BytesIO()
+    try:
+        import pandas as pd
+        with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+            df_detalle.to_excel(writer, sheet_name="Detalle_Facturas", index=False)
+            df_resumen.to_excel(writer, sheet_name="Resumen_Recaudo", index=False)
+        return buf.getvalue()
+    except Exception:
+        return df_detalle.to_csv(index=False).encode("utf-8-sig")
+
 def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> None:
     import re
     import urllib.parse
@@ -813,22 +869,91 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
     st.markdown("### 🛵 Ruta Domiciliarios")
     st.caption("Panel móvil para gestión de entregas en tiempo real y cuadre de ruta.")
 
-    domis_disponibles = ["Fernando", "Jannier", "Domiciliario 3", "David"]
-    try:
-        for d in (obtener_domiciliarios_ruta() or []):
-            d_clean = str(d).strip()
-            if d_clean and d_clean not in domis_disponibles:
-                domis_disponibles.append(d_clean)
-    except Exception:
-        pass
-
+    domis_disponibles = list(DOMICILIARIOS_BASE)
     idx_default = 0
-    if "sel_domi_ruta" in st.session_state and st.session_state["sel_domi_ruta"] in domis_disponibles:
-        idx_default = domis_disponibles.index(st.session_state["sel_domi_ruta"])
-    elif usuario in domis_disponibles:
-        idx_default = domis_disponibles.index(usuario)
+    sel_prev = st.session_state.get("sel_domi_ruta")
+    if sel_prev:
+        norm_prev = normalizar_nombre_domiciliario(sel_prev)
+        if norm_prev in domis_disponibles:
+            idx_default = domis_disponibles.index(norm_prev)
+    else:
+        norm_usr = normalizar_nombre_domiciliario(usuario)
+        if norm_usr in domis_disponibles:
+            idx_default = domis_disponibles.index(norm_usr)
 
     domi_activo = st.selectbox("Domiciliario Activo", domis_disponibles, index=idx_default, key="sel_domi_ruta")
+    domi_aliases = obtener_aliases_domiciliario(domi_activo)
+    domi_placeholders = ",".join("?" for _ in domi_aliases)
+
+    # --- BLOQUE ADITIVO MÓVIL: Cargar Bolsa con Cámara/Foto + OCR (no altera vista existente) ---
+    with st.expander("Cargar Bolsa a Ruta (Cámara / Foto + OCR)", expanded=False):
+        st.caption(f"Toma foto de la factura física en la bolsa desde el celular y confirma los datos para pasarla a EN_RUTA ({domi_activo}).")
+        foto_cam = st.camera_input("Tomar foto de la factura en la bolsa", key="domi_cam_bolsa")
+        foto_sub = st.file_uploader("O subir imagen de factura", type=["jpg", "jpeg", "png", "webp"], key="domi_up_bolsa")
+        img_fuente = foto_cam if foto_cam is not None else foto_sub
+        ocr_info = _extraer_texto_factura_ocr(img_fuente.getvalue()) if img_fuente is not None else {
+            "texto_crudo": "", "numero_factura": "", "valor_total": 0.0, "ocr_activo": False
+        }
+        if img_fuente is not None:
+            from pathlib import Path as _Path
+            from datetime import datetime as _dt
+            _ev_dir = _Path("data/evidencias_bolsas")
+            _ev_dir.mkdir(parents=True, exist_ok=True)
+            _ext = _Path(getattr(img_fuente, "name", "bolsa.jpg")).suffix or ".jpg"
+            _ruta_img = str(_ev_dir / f"bolsa_{_dt.now().strftime('%Y%m%d_%H%M%S')}{_ext}")
+            _Path(_ruta_img).write_bytes(img_fuente.getvalue())
+            if ocr_info["ocr_activo"]:
+                st.caption("Lectura OCR ejecutada: verifica los campos antes de guardar.")
+            else:
+                st.caption("Foto guardada como evidencia. Completa o verifica los datos de la factura.")
+        else:
+            _ruta_img = ""
+
+        fac_ocr = st.text_input("N.° de Factura", value=ocr_info["numero_factura"], placeholder="Ej: FAC-1050", key="domi_ocr_fac")
+        cli_ocr = st.text_input("Cliente", placeholder="Nombre del cliente", key="domi_ocr_cli")
+        dir_ocr = st.text_input("Dirección / Barrio", placeholder="Dirección en la factura", key="domi_ocr_dir")
+        val_ocr = st.number_input("Valor ($)", min_value=0.0, value=float(ocr_info["valor_total"]), step=1000.0, format="%.0f", key="domi_ocr_val")
+        mp_ocr = st.selectbox("Medio de pago", ["Efectivo", "Nequi / Transferencia", "Ya Pagado", "Datáfono"], key="domi_ocr_mp")
+
+        if st.button("Guardar Bolsa en Ruta", key="domi_btn_guardar_bolsa", use_container_width=True):
+            if not fac_ocr.strip() or not cli_ocr.strip():
+                st.warning("Ingresa al menos el N.° de Factura y el Cliente.")
+            else:
+                try:
+                    import sqlite3 as _sq
+                    from datetime import datetime as _dt2
+                    _ahora = _dt2.now().strftime("%Y-%m-%d %H:%M:%S")
+                    _jor = "PM" if _dt2.now().hour >= 13 else "AM"
+                    _domi_sel = domi_activo
+                    _c = _sq.connect("data/nextura_control.db")
+                    _c.execute(
+                        """
+                        INSERT OR REPLACE INTO pedidos (
+                            numero_factura, cliente, direccion, telefono, estado, oleada,
+                            domiciliario, jornada, fecha_creacion, usuario_creacion,
+                            total_unidades, valor_total, metodo_pago, hora_salida_ruta
+                        ) VALUES (?, ?, ?, '', 'EN_RUTA', ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                        """,
+                        (
+                            fac_ocr.strip().upper(),
+                            cli_ocr.strip(),
+                            dir_ocr.strip() or "Sin dirección",
+                            _jor,
+                            _domi_sel,
+                            _jor,
+                            _ahora,
+                            _domi_sel,
+                            float(val_ocr),
+                            mp_ocr,
+                            _ahora,
+                        ),
+                    )
+                    _c.commit()
+                    _c.close()
+                    st.success(f"Bolsa {fac_ocr.strip().upper()} agregada a EN_RUTA para {_domi_sel}.")
+                    st.rerun()
+                except Exception as _err:
+                    st.error(f"Error al guardar bolsa: {_err}")
 
     conn = get_connection()
     try:
@@ -856,9 +981,9 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
             + ("fecha_creacion ASC" if has_creacion else "numero_factura ASC")
         )
         pedidos_ruta = pd.read_sql_query(
-            f"SELECT {', '.join(sel_cols)} FROM pedidos WHERE domiciliario = ? AND estado IN ('EN_RUTA', 'ENTREGADO', 'DEVUELTO') {order_by}",
+            f"SELECT {', '.join(sel_cols)} FROM pedidos WHERE TRIM(UPPER(COALESCE(domiciliario, ''))) IN ({domi_placeholders}) AND estado IN ('EN_RUTA', 'ENTREGADO', 'DEVUELTO') {order_by}",
             conn,
-            params=(domi_activo,),
+            params=domi_aliases,
         )
     finally:
         conn.close()
@@ -901,6 +1026,9 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
 
     relacion_filas = []
     total_efectivo = 0.0
+    total_nequi_transf = 0.0
+    total_ya_pagado = 0.0
+    total_datafono = 0.0
     total_transf_otros = 0.0
     total_recaudado = 0.0
     total_devuelto_valor = 0.0
@@ -931,8 +1059,18 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
         recaudo_pedido = val_num if est == "ENTREGADO" else 0.0
         if est == "ENTREGADO":
             total_recaudado += val_num
-            if "EFECTIVO" in mpago.upper():
+            mp_up = mpago.upper()
+            if "EFECTIVO" in mp_up:
                 total_efectivo += val_num
+            elif "NEQUI" in mp_up or "TRANSFER" in mp_up or "DAVIPLATA" in mp_up or "BANCOLOMBIA" in mp_up:
+                total_nequi_transf += val_num
+                total_transf_otros += val_num
+            elif "YA PAGADO" in mp_up or "ANTICIPADO" in mp_up:
+                total_ya_pagado += val_num
+                total_transf_otros += val_num
+            elif "DATAFONO" in mp_up or "DATÁFONO" in mp_up:
+                total_datafono += val_num
+                total_transf_otros += val_num
             else:
                 total_transf_otros += val_num
         elif est == "DEVUELTO":
@@ -1035,10 +1173,45 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
                             detalle_txt = f"{motivo_sel}" + (f" - {obs_sel.strip()}" if obs_sel.strip() else "")
                             novedades_turno.append(f"[{hora_txt}] Fac {num_fac} ({cliente_txt}): {detalle_txt}")
 
+                            ahora_full = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                            ahora_dia = datetime.now().strftime("%Y-%m-%d")
+                            mins_nov = 0
+                            if dt_ini_ped is not None:
+                                mins_nov = max(0, int((datetime.now() - dt_ini_ped).total_seconds() // 60))
+
                             for fn_call in (
-                                lambda: registrar_devolucion_ruta(num_fac, detalle_txt, usuario),
-                                lambda: registrar_novedad_ruta_db(domi_activo, jornada, num_fac, cliente_txt, motivo_sel, obs_sel.strip(), usuario),
-                                lambda: sincronizar_novedad_a_sheets(domi_activo, jornada, num_fac, cliente_txt, motivo_sel, obs_sel.strip()),
+                                lambda: registrar_devolucion_ruta(
+                                    numero_factura=num_fac,
+                                    domiciliario=domi_activo,
+                                    motivo=motivo_sel,
+                                    observacion=obs_sel.strip(),
+                                ),
+                                lambda: registrar_novedad_ruta_db(
+                                    numero_factura=num_fac,
+                                    cliente=cliente_txt,
+                                    direccion=dir_txt,
+                                    telefono=str(ped.get("telefono") or ""),
+                                    domiciliario=domi_activo,
+                                    jornada=jornada,
+                                    tipo_novedad=motivo_sel,
+                                    detalle=obs_sel.strip(),
+                                    minutos_transcurridos=mins_nov,
+                                    fecha_hora=ahora_full,
+                                    fecha_dia=ahora_dia,
+                                ),
+                                lambda: sincronizar_novedad_a_sheets(
+                                    domiciliario=domi_activo,
+                                    jornada=jornada,
+                                    numero_factura=num_fac,
+                                    cliente=cliente_txt,
+                                    direccion=dir_txt,
+                                    telefono=str(ped.get("telefono") or ""),
+                                    tipo_novedad=motivo_sel,
+                                    detalle=obs_sel.strip(),
+                                    minutos_transcurridos=mins_nov,
+                                    fecha_hora=ahora_full,
+                                    fecha_dia=ahora_dia,
+                                ),
                                 lambda: sincronizar_todo_a_sheets(),
                             ):
                                 try:
@@ -1051,24 +1224,119 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
 
     st.divider()
 
-    st.markdown("#### 💰 Relación de Recaudo, Medio de Pago y Tiempo de Entrega")
+    st.markdown(f"#### 💰 Relación de Recaudo, Medio de Pago y Tiempo de Entrega · {domi_activo}")
     mr1, mr2, mr3, mr4 = st.columns(4)
     mr1.metric("Efectivo", f"${total_efectivo:,.0f}")
     mr2.metric("Transferencias / Otros", f"${total_transf_otros:,.0f}")
     mr3.metric("Total Recaudado", f"${total_recaudado:,.0f}")
     mr4.metric("Total Devuelto", f"${total_devuelto_valor:,.0f}")
+    st.caption(
+        f"Desglose medios ({domi_activo}): **Efectivo:** ${total_efectivo:,.0f} · "
+        f"**Nequi / Transferencia:** ${total_nequi_transf:,.0f} · "
+        f"**Ya Pagado:** ${total_ya_pagado:,.0f} · "
+        f"**Datáfono:** ${total_datafono:,.0f}"
+    )
 
     if relacion_filas:
         st.dataframe(pd.DataFrame(relacion_filas), use_container_width=True, hide_index=True)
     else:
-        st.caption("Sin domicilios registrados para este domiciliario.")
+        st.caption(f"Sin domicilios registrados para {domi_activo}.")
 
     st.divider()
 
+    # --- BLOQUE ADITIVO: Descarga Cuadre en Excel (.xlsx) ---
+    if "btn_dl_cuadre_xlsx" not in st.session_state:
+        try:
+            import sqlite3 as _sq_ex
+            from datetime import date as _dt_ex
+            import pandas as _pd_ex
+
+            _domi_ex = domi_activo
+            _aliases_ex = obtener_aliases_domiciliario(_domi_ex)
+            _ph_ex = ",".join("?" for _ in _aliases_ex)
+            _hoy_ex = _dt_ex.today().strftime("%Y-%m-%d")
+            _c_ex = _sq_ex.connect("data/nextura_control.db")
+            _df_ex = _pd_ex.read_sql_query(
+                f"SELECT * FROM pedidos WHERE TRIM(UPPER(COALESCE(domiciliario, ''))) IN ({_ph_ex})",
+                _c_ex,
+                params=_aliases_ex,
+            )
+            _c_ex.close()
+
+            if not _df_ex.empty:
+                _col_fec = "fecha_entrega" if "fecha_entrega" in _df_ex.columns else "fecha_creacion"
+                _dt_series = _pd_ex.to_datetime(
+                    _df_ex.get("fecha_entrega", _df_ex.get("fecha_creacion", "")),
+                    errors="coerce",
+                )
+                _df_hoy = _df_ex[_dt_series.dt.strftime("%Y-%m-%d") == _hoy_ex]
+                _df_base = _df_hoy if not _df_hoy.empty else _df_ex
+
+                _df_det = _pd_ex.DataFrame({
+                    "Numero_Factura": _df_base["numero_factura"].astype(str),
+                    "Fecha": _dt_series.loc[_df_base.index].dt.strftime("%Y-%m-%d %H:%M").fillna(
+                        _df_base.get("fecha_creacion", "").astype(str)
+                    ),
+                    "Medio_Pago": _df_base.get("metodo_pago", "Efectivo").fillna("Efectivo").astype(str),
+                    "Cliente": _df_base.get("cliente", "-").fillna("-").astype(str),
+                    "Estado": _df_base.get("estado", "EN_RUTA").fillna("EN_RUTA").astype(str),
+                    "Valor": _pd_ex.to_numeric(_df_base.get("valor_total", 0), errors="coerce").fillna(0.0),
+                })
+
+                _df_res = (
+                    _df_det.groupby("Medio_Pago", as_index=False)
+                    .agg(Facturas=("Numero_Factura", "count"), Total_Recaudado=("Valor", "sum"))
+                    .sort_values("Total_Recaudado", ascending=False)
+                )
+                _tot_gral = float(_df_det["Valor"].sum())
+                _df_det_export = _pd_ex.concat(
+                    [
+                        _df_det,
+                        _pd_ex.DataFrame([{
+                            "Numero_Factura": "TOTAL",
+                            "Fecha": "",
+                            "Medio_Pago": "",
+                            "Cliente": "",
+                            "Estado": "",
+                            "Valor": _tot_gral,
+                        }]),
+                    ],
+                    ignore_index=True,
+                )
+                _df_res_export = _pd_ex.concat(
+                    [
+                        _df_res,
+                        _pd_ex.DataFrame([{
+                            "Medio_Pago": "TOTAL VENDIDO / RECAUDADO",
+                            "Facturas": int(_df_det["Numero_Factura"].count()),
+                            "Total_Recaudado": _tot_gral,
+                        }]),
+                    ],
+                    ignore_index=True,
+                )
+
+                _xlsx_bytes = _generar_excel_cuadre_domi(_df_det_export, _df_res_export)
+                st.download_button(
+                    label=f"Descargar Cuadre en Excel (.xlsx) · {_domi_ex}",
+                    data=_xlsx_bytes,
+                    file_name=f"cuadre_{_domi_ex.replace(' ', '_')}_{_hoy_ex}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True,
+                    key="dl_cuadre_domi_xlsx_btn",
+                )
+        except Exception as _e_xlsx:
+            st.caption(f"Nota exportación Excel: {_e_xlsx}")
+
+
     st.markdown("#### 📱 Novedades en Ruta y Envío Rápido por WhatsApp")
     facturas_lista = [str(x).strip() for x in pedidos_ruta["numero_factura"].tolist() if str(x).strip()]
-    mapa_cliente_fac = {
-        str(r["numero_factura"]).strip(): str(r["cliente"] or "Cliente sin dato").strip()
+    mapa_pedido_fac = {
+        str(r["numero_factura"]).strip(): {
+            "cliente": str(r.get("cliente") or "Cliente sin dato").strip(),
+            "direccion": str(r.get("direccion") or "").strip(),
+            "telefono": str(r.get("telefono") or "").strip(),
+            "fecha_creacion": r.get("fecha_despacho") or r.get("fecha_creacion"),
+        }
         for _, r in pedidos_ruta.iterrows()
     }
 
@@ -1092,13 +1360,44 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
         )
         if st.button("Registrar Novedad del Turno", key=f"btn_reg_nov_{key_turno}", use_container_width=True):
             hora_now = datetime.now().strftime("%H:%M")
-            cli_nov = mapa_cliente_fac.get(fac_nov, "Cliente sin dato")
+            ahora_full = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            ahora_dia = datetime.now().strftime("%Y-%m-%d")
+            info_p = mapa_pedido_fac.get(fac_nov, {})
+            cli_nov = info_p.get("cliente", "Cliente sin dato")
+            dir_nov = info_p.get("direccion", "")
+            tel_nov = info_p.get("telefono", "")
+            dt_ini_nov = _parse_dt(info_p.get("fecha_creacion"))
+            mins_nov = max(0, int((datetime.now() - dt_ini_nov).total_seconds() // 60)) if dt_ini_nov else 0
             obs_limpia = (detalle_nov or "").strip()
             texto_nov = f"[{hora_now}] Fac {fac_nov} ({cli_nov}): {tipo_nov}" + (f" - {obs_limpia}" if obs_limpia else "")
             novedades_turno.append(texto_nov)
             for fn_nov in (
-                lambda: registrar_novedad_ruta_db(domi_activo, jornada, fac_nov, cli_nov, tipo_nov, obs_limpia, usuario),
-                lambda: sincronizar_novedad_a_sheets(domi_activo, jornada, fac_nov, cli_nov, tipo_nov, obs_limpia),
+                lambda: registrar_novedad_ruta_db(
+                    numero_factura=fac_nov,
+                    cliente=cli_nov,
+                    direccion=dir_nov,
+                    telefono=tel_nov,
+                    domiciliario=domi_activo,
+                    jornada=jornada,
+                    tipo_novedad=tipo_nov,
+                    detalle=obs_limpia,
+                    minutos_transcurridos=mins_nov,
+                    fecha_hora=ahora_full,
+                    fecha_dia=ahora_dia,
+                ),
+                lambda: sincronizar_novedad_a_sheets(
+                    domiciliario=domi_activo,
+                    jornada=jornada,
+                    numero_factura=fac_nov,
+                    cliente=cli_nov,
+                    direccion=dir_nov,
+                    telefono=tel_nov,
+                    tipo_novedad=tipo_nov,
+                    detalle=obs_limpia,
+                    minutos_transcurridos=mins_nov,
+                    fecha_hora=ahora_full,
+                    fecha_dia=ahora_dia,
+                ),
             ):
                 try:
                     fn_nov()
@@ -1107,267 +1406,339 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
             st.success("Novedad registrada en el cierre del turno.")
             st.rerun()
 
+    # Cargar novedades persistidas del turno en SQLite y combinarlas sin duplicados
+    novedades_consolidadas: List[str] = list(novedades_turno)
+    try:
+        conn_nv = get_connection()
+        try:
+            rows_nv = conn_nv.execute(
+                f"""SELECT fecha_hora, numero_factura, cliente, tipo_novedad, detalle
+                   FROM novedades_ruta
+                   WHERE TRIM(UPPER(COALESCE(domiciliario, ''))) IN ({domi_placeholders})
+                     AND fecha_dia = date('now', 'localtime')
+                     AND UPPER(COALESCE(jornada, 'AM')) = UPPER(?)
+                   ORDER BY id ASC""",
+                domi_aliases + (jornada,),
+            ).fetchall()
+            for rn in rows_nv:
+                fh_nv = str(rn["fecha_hora"] or "")
+                hhmm = fh_nv[11:16] if len(fh_nv) >= 16 else datetime.now().strftime("%H:%M")
+                det_nv = str(rn["detalle"] or "").strip()
+                txt_db = f"[{hhmm}] Fac {rn['numero_factura']} ({rn['cliente']}): {rn['tipo_novedad']}" + (f" - {det_nv}" if det_nv else "")
+                if txt_db not in novedades_consolidadas:
+                    novedades_consolidadas.append(txt_db)
+        finally:
+            conn_nv.close()
+    except Exception:
+        pass
+
     fecha_hora_cierre = datetime.now().strftime("%Y-%m-%d %H:%M")
     lineas_nov_msg = (
-        chr(10).join([f"  - {item}" for item in novedades_turno])
-        if novedades_turno
+        "\n".join([f"  - {item}" for item in novedades_consolidadas])
+        if novedades_consolidadas
         else "  - Sin novedades registradas"
     )
 
-    mensaje_cierre = chr(10).join([
+    mensaje_cierre = "\n".join([
         "📋 CIERRE DE TURNO - NEXTURA CONTROL",
-        f"- Domiciliario: {domi_activo} | Jornada: {jornada}",
-        f"- Fecha/Hora cierre: {fecha_hora_cierre}",
-        f"- Despachados: {total_despachados} | Entregados: {entregados} | Devueltos: {devueltos} | Pendientes: {pendientes}",
-        f"- Resumen de Recaudo: Efectivo ${total_efectivo:,.0f} | Transferencias/Otros ${total_transf_otros:,.0f} | Total Recaudado ${total_recaudado:,.0f} | Total Devuelto ${total_devuelto_valor:,.0f}",
-        "- Novedades del turno:",
+        f"• Domiciliario: {domi_activo} | Jornada: {jornada}",
+        f"• Fecha/Hora cierre: {fecha_hora_cierre}",
+        f"• Despachados: {total_despachados} | Entregados: {entregados} | Devueltos: {devueltos} | Pendientes: {pendientes}",
+        f"• Resumen de Recaudo: Efectivo ${total_efectivo:,.0f} | Transferencias/Otros ${total_transf_otros:,.0f} | Total Recaudado ${total_recaudado:,.0f} | Total Devuelto ${total_devuelto_valor:,.0f}",
+        "• Novedades del turno:",
         lineas_nov_msg,
     ])
 
     st.text_area(
-        "Mensaje automático para WhatsApp (solo lectura)",
+        "Mensaje automático para Supervisor (solo lectura)",
         value=mensaje_cierre,
         height=210,
         disabled=True,
         key=f"msg_wa_lock_{key_turno}",
     )
 
-    wa_abierto_url = f"https://wa.me/?text={urllib.parse.quote(mensaje_cierre)}"
+    supervisor_tel = "573209891038"
+    wa_supervisor_url = f"https://wa.me/{supervisor_tel}?text={urllib.parse.quote(mensaje_cierre)}"
     st.link_button(
-        "📲 Enviar Reporte por WhatsApp",
-        url=wa_abierto_url,
+        "📲 Enviar Reporte / Novedad al Supervisor por WhatsApp",
+        url=wa_supervisor_url,
         use_container_width=True,
     )
 
     hist_df = pedidos_ruta[pedidos_ruta["estado"].isin(["ENTREGADO", "DEVUELTO"])]
+    hist_filas = [r for r in relacion_filas if r["Estado"] in ("ENTREGADO", "DEVUELTO")]
     with st.expander(f"Historial de Entregas Realizadas Hoy ({len(hist_df)})", expanded=False):
         if hist_df.empty:
             st.caption("Aún no hay entregas cerradas en esta ruta.")
         else:
-            st.dataframe(pd.DataFrame(relacion_filas), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(hist_filas), use_container_width=True, hide_index=True)
 
 def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) -> None:
-    st.markdown("### 📊 Tablero del Supervisor")
-    st.caption(
-        "Resumen general de operación: ventas diarias (AM vs. PM), estados de pedidos, "
-        "valor de venta en inventario (Bodega vs. Estantería), devoluciones y evidencias de empaque."
+    import sqlite3
+    from pathlib import Path
+    import altair as alt
+    import pandas as pd
+    import streamlit as st
+
+    st.markdown(
+        """
+        <style>
+        .nx-kpi {
+            padding: 12px 14px;
+            border-bottom: 2px solid #E2E8F0;
+            margin-bottom: 8px;
+        }
+        .nx-kpi.primary {
+            border-bottom-color: #09293E;
+        }
+        .nx-kpi.blue {
+            border-bottom-color: #1F6AFF;
+        }
+        .nx-kpi.mint {
+            border-bottom-color: #2FD1A2;
+        }
+        .nx-kpi-lbl {
+            font-size: 0.78rem;
+            color: #64748B;
+            font-weight: 600;
+            margin-bottom: 4px;
+        }
+        .nx-kpi-num {
+            font-size: 1.55rem;
+            color: #0B1C2D;
+            font-weight: 700;
+            line-height: 1.1;
+        }
+        .nx-kpi-note {
+            font-size: 0.76rem;
+            color: #475569;
+            margin-top: 4px;
+        }
+        .nx-sec-title {
+            font-size: 0.98rem;
+            font-weight: 700;
+            color: #09293E;
+            margin: 8px 0 6px 0;
+        }
+        .nx-mini-box {
+            padding: 10px 12px;
+            background: #F8FAFC;
+            border-radius: 8px;
+            border: 1px solid #E2E8F0;
+            margin-bottom: 8px;
+        }
+        .nx-mini-lbl {
+            font-size: 0.76rem;
+            color: #64748B;
+            font-weight: 600;
+        }
+        .nx-mini-val {
+            font-size: 1.1rem;
+            color: #0B1C2D;
+            font-weight: 700;
+            margin-top: 2px;
+        }
+        .nx-mini-sub {
+            font-size: 0.74rem;
+            color: #64748B;
+            margin-top: 2px;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
     )
 
-    conn = get_connection()
+    st.markdown("### Resumen Gerencial")
+    st.caption("Consolidado ejecutivo de operación: ventas por jornada, estados de pedidos y control.")
+
+    db_path = Path("data/nextura_control.db")
+    conn = None
     try:
-        # 1. Resumen por estado de pedidos
-        try:
-            df_est = pd.read_sql_query(
-                """
-                SELECT
-                    COALESCE(estado, 'SIN_ESTADO') AS Estado_Pedido,
-                    COUNT(*) AS Cantidad_Pedidos,
-                    COALESCE(SUM(total_unidades), 0) AS Unidades,
-                    COALESCE(SUM(valor_total), 0) AS Valor_Total
-                FROM pedidos
-                GROUP BY COALESCE(estado, 'SIN_ESTADO')
-                ORDER BY Cantidad_Pedidos DESC
-                """,
-                conn,
-            )
-        except Exception:
-            df_est = pd.DataFrame()
+        if db_path.exists():
+            conn = sqlite3.connect(db_path)
+    except Exception:
+        conn = None
 
-        # 2. Venta diaria por jornada (AM vs. PM)
+    def _safe_df(query: str, params=()) -> pd.DataFrame:
+        if conn is None:
+            return pd.DataFrame()
         try:
-            df_jornada = pd.read_sql_query(
-                """
-                SELECT
-                    date(COALESCE(fecha_creacion, CURRENT_TIMESTAMP)) AS Fecha,
-                    UPPER(COALESCE(jornada, 'SIN_JORNADA')) AS Jornada,
-                    COUNT(*) AS Facturas,
-                    COALESCE(SUM(total_unidades), 0) AS Unidades_Vendidas,
-                    COALESCE(SUM(valor_total), 0) AS Venta_Total
-                FROM pedidos
-                GROUP BY date(COALESCE(fecha_creacion, CURRENT_TIMESTAMP)), UPPER(COALESCE(jornada, 'SIN_JORNADA'))
-                ORDER BY Fecha DESC, Jornada ASC
-                """,
-                conn,
-            )
+            return pd.read_sql_query(query, conn, params=params)
         except Exception:
-            df_jornada = pd.DataFrame()
+            return pd.DataFrame()
 
-        # 3. Valor de venta en inventario separado entre Bodega y Estantería
+    def _safe_val(query: str, params=(), default=0.0):
+        if conn is None:
+            return default
         try:
-            df_inv_raw = pd.read_sql_query(
-                """
-                SELECT
-                    i.sku,
-                    COALESCE(p.nombre, i.sku) AS Producto,
-                    COALESCE(i.ubicacion, 'SIN-UBIC') AS Ubicacion,
-                    COALESCE(i.cantidad, 0) AS Cantidad,
-                    COALESCE(p.precio_unitario, 0) AS Precio_Venta
-                FROM inventario i
-                LEFT JOIN productos p ON i.sku = p.sku
-                WHERE COALESCE(i.cantidad, 0) > 0
-                """,
-                conn,
-            )
+            cur = conn.cursor()
+            row = cur.execute(query, params).fetchone()
+            return row[0] if row and row[0] is not None else default
         except Exception:
-            df_inv_raw = pd.DataFrame()
+            return default
 
-        # 4. Devoluciones registradas
-        try:
-            df_devs = pd.read_sql_query(
-                """
-                SELECT
-                    d.id,
-                    COALESCE(d.numero_factura, 'SIN-FACTURA') AS Factura,
-                    d.sku AS SKU,
-                    COALESCE(p.nombre, d.sku) AS Producto,
-                    COALESCE(d.lote, 'SIN-LOTE') AS Lote,
-                    COALESCE(d.cantidad, 0) AS Cantidad,
-                    COALESCE(d.motivo, '') AS Motivo,
-                    COALESCE(d.domiciliario, '') AS Domiciliario,
-                    COALESCE(d.estado, 'EN_REVISION') AS Estado,
-                    COALESCE(d.fecha_devolucion, '') AS Fecha
-                FROM devoluciones d
-                LEFT JOIN productos p ON d.sku = p.sku
-                ORDER BY d.id DESC
-                """,
-                conn,
-            )
-        except Exception:
-            df_devs = pd.DataFrame()
+    total_pedidos = int(_safe_val("SELECT COUNT(*) FROM pedidos", default=0))
+    dev_aprob = int(_safe_val("SELECT COALESCE(SUM(cantidad), 0) FROM devoluciones WHERE UPPER(COALESCE(estado, '')) LIKE '%APROB%'", default=0))
+    dev_rech = int(_safe_val("SELECT COALESCE(SUM(cantidad), 0) FROM devoluciones WHERE UPPER(COALESCE(estado, '')) LIKE '%RECH%'", default=0))
+    empaques_reg = int(_safe_val("SELECT COUNT(*) FROM evidencias_empaque", default=0))
 
-        # 5. Evidencias de empaque y usuario que empacó
-        try:
-            df_emp = pd.read_sql_query(
-                """
-                SELECT
-                    id,
-                    numero_factura AS Factura,
-                    operario_empaque AS Operario_Empaque,
-                    usuario_sesion AS Usuario_Sesion,
-                    COALESCE(jornada, '') AS Jornada,
-                    COALESCE(ruta_foto, '') AS Evidencia_Foto,
-                    COALESCE(observaciones, '') AS Observaciones,
-                    fecha_registro AS Fecha
-                FROM evidencias_empaque
-                ORDER BY id DESC
-                LIMIT 50
-                """,
-                conn,
-            )
-        except Exception:
-            df_emp = pd.DataFrame()
-    finally:
-        conn.close()
+    df_jornada = _safe_df(
+        """
+        SELECT COALESCE(NULLIF(TRIM(jornada), ''), 'AM') AS Jornada,
+               COUNT(*) AS Pedidos,
+               COALESCE(SUM(total), 0) AS Venta
+        FROM pedidos
+        GROUP BY COALESCE(NULLIF(TRIM(jornada), ''), 'AM')
+        """
+    )
 
     venta_am = 0.0
     venta_pm = 0.0
+    ped_am = 0
+    ped_pm = 0
     if not df_jornada.empty:
-        hoy_str = datetime.now().strftime("%Y-%m-%d")
-        df_hoy = df_jornada[df_jornada["Fecha"] == hoy_str]
-        base_j = df_hoy if not df_hoy.empty else df_jornada
-        venta_am = float(base_j[base_j["Jornada"] == "AM"]["Venta_Total"].sum())
-        venta_pm = float(base_j[base_j["Jornada"] == "PM"]["Venta_Total"].sum())
+        for _, r in df_jornada.iterrows():
+            j_txt = str(r["Jornada"]).upper()
+            val_j = float(pd.to_numeric(r["Venta"], errors="coerce") or 0.0)
+            cnt_j = int(pd.to_numeric(r["Pedidos"], errors="coerce") or 0)
+            if "PM" in j_txt:
+                venta_pm += val_j
+                ped_pm += cnt_j
+            else:
+                venta_am += val_j
+                ped_am += cnt_j
 
-    valor_bodega = 0.0
-    valor_estanteria = 0.0
-    uds_bodega = 0
-    uds_estanteria = 0
+    venta_total = venta_am + venta_pm
 
-    if not df_inv_raw.empty:
-        df_inv_raw["Valor_Venta"] = df_inv_raw["Cantidad"].astype(float) * df_inv_raw["Precio_Venta"].astype(float)
-
-        def _clasificar_zona(ub: str) -> str:
-            u = (ub or "").strip().upper()
-            if u.startswith("LOC-A") or u.startswith("EST") or "ESTANTER" in u:
-                return "Estantería"
-            return "Bodega"
-
-        df_inv_raw["Zona"] = df_inv_raw["Ubicacion"].apply(_clasificar_zona)
-        valor_bodega = float(df_inv_raw[df_inv_raw["Zona"] == "Bodega"]["Valor_Venta"].sum())
-        valor_estanteria = float(df_inv_raw[df_inv_raw["Zona"] == "Estantería"]["Valor_Venta"].sum())
-        uds_bodega = int(df_inv_raw[df_inv_raw["Zona"] == "Bodega"]["Cantidad"].sum())
-        uds_estanteria = int(df_inv_raw[df_inv_raw["Zona"] == "Estantería"]["Cantidad"].sum())
-
-    uds_dev_aprobadas = 0
-    cant_dev_rechazadas = 0
-    if not df_devs.empty:
-        uds_dev_aprobadas = int(df_devs[df_devs["Estado"] == "APROBADA"]["Cantidad"].sum())
-        cant_dev_rechazadas = int((df_devs["Estado"] == "RECHAZADA").sum())
-
-    m1, m2, m3, m4 = st.columns(4)
-    with m1:
-        st.metric("☀️ Venta Jornada AM", f"${venta_am:,.0f}")
-    with m2:
-        st.metric("🌙 Venta Jornada PM", f"${venta_pm:,.0f}")
-    with m3:
-        st.metric("🏬 Valor Venta Bodega", f"${valor_bodega:,.0f}", f"{uds_bodega} UND")
-    with m4:
-        st.metric("🗄️ Valor Venta Estantería", f"${valor_estanteria:,.0f}", f"{uds_estanteria} UND")
-
-    m5, m6, m7, m8 = st.columns(4)
-    with m5:
-        total_ped = int(df_est["Cantidad_Pedidos"].sum()) if not df_est.empty else 0
-        st.metric("🧾 Total Pedidos / Facturas", total_ped)
-    with m6:
-        st.metric("↩️ UND Devueltas Aprobadas", uds_dev_aprobadas)
-    with m7:
-        st.metric("🚫 Devoluciones Rechazadas", cant_dev_rechazadas)
-    with m8:
-        st.metric("📦 Empaques Registrados", len(df_emp))
-
-    st.divider()
-
-    col_left, col_right = st.columns([1, 1], gap="medium")
-    with col_left:
-        st.markdown("##### 📍 Resumen por Estación / Estado")
-        if df_est.empty:
-            st.info("No hay pedidos registrados aún para resumir por estación.")
-        else:
-            df_est_show = df_est.copy()
-            df_est_show["Valor_Total"] = df_est_show["Valor_Total"].apply(lambda x: f"${float(x or 0):,.0f}")
-            st.dataframe(df_est_show, use_container_width=True, hide_index=True)
-
-    with col_right:
-        st.markdown("##### 🕒 Venta Diaria por Jornada (AM vs. PM)")
-        if df_jornada.empty:
-            st.info("No hay ventas registradas por jornada todavía.")
-        else:
-            df_j_show = df_jornada.copy()
-            df_j_show["Venta_Total"] = df_j_show["Venta_Total"].apply(lambda x: f"${float(x or 0):,.0f}")
-            st.dataframe(df_j_show, use_container_width=True, hide_index=True)
-
-    st.markdown("---")
-    st.markdown("##### 📦 Detalle de Valor de Venta en Inventario (Bodega vs. Estantería)")
-    if df_inv_raw.empty:
-        st.info("No hay existencias con valor de venta registradas en inventario.")
-    else:
-        df_zona_res = (
-            df_inv_raw.groupby("Zona", as_index=False)
-            .agg(Unidades=("Cantidad", "sum"), Valor_Venta=("Valor_Venta", "sum"))
+    # Fila 1: 3 KPIs claros y espaciados
+    k1, k2, k3 = st.columns(3)
+    with k1:
+        st.markdown(
+            f'<div class="nx-kpi primary"><div class="nx-kpi-lbl">Venta Consolidada</div>'
+            f'<div class="nx-kpi-num">${venta_total:,.0f}</div>'
+            f'<div class="nx-kpi-note">AM: ${venta_am:,.0f} · PM: ${venta_pm:,.0f}</div></div>',
+            unsafe_allow_html=True,
         )
-        df_zona_res["Valor_Venta"] = df_zona_res["Valor_Venta"].apply(lambda x: f"${float(x or 0):,.0f}")
-        st.dataframe(df_zona_res, use_container_width=True, hide_index=True)
+    with k2:
+        st.markdown(
+            f'<div class="nx-kpi blue"><div class="nx-kpi-lbl">Pedidos / Facturas</div>'
+            f'<div class="nx-kpi-num">{total_pedidos}</div>'
+            f'<div class="nx-kpi-note">{ped_am} en AM · {ped_pm} en PM</div></div>',
+            unsafe_allow_html=True,
+        )
+    with k3:
+        st.markdown(
+            f'<div class="nx-kpi mint"><div class="nx-kpi-lbl">Control Operativo</div>'
+            f'<div class="nx-kpi-num">{empaques_reg} empaques</div>'
+            f'<div class="nx-kpi-note">Devoluciones: {dev_aprob} aprob. / {dev_rech} rech.</div></div>',
+            unsafe_allow_html=True,
+        )
 
-        df_det = df_inv_raw[["Zona", "Ubicacion", "sku", "Producto", "Cantidad", "Precio_Venta", "Valor_Venta"]].copy()
-        df_det["Precio_Venta"] = df_det["Precio_Venta"].apply(lambda x: f"${float(x or 0):,.0f}")
-        df_det["Valor_Venta"] = df_det["Valor_Venta"].apply(lambda x: f"${float(x or 0):,.0f}")
-        st.dataframe(df_det, use_container_width=True, hide_index=True)
+    # Fila 2: 2 columnas limpias (Jornadas vs Estados)
+    c_izq, c_der = st.columns(2)
 
-    st.markdown("---")
-    st.markdown("##### 🛑 Resumen de Devoluciones")
-    if df_devs.empty:
-        st.info("No hay devoluciones registradas.")
-    else:
-        st.dataframe(df_devs, use_container_width=True, hide_index=True)
+    with c_izq:
+        st.markdown('<div class="nx-sec-title">Venta por Jornada (AM vs. PM)</div>', unsafe_allow_html=True)
+        df_j_plot = pd.DataFrame({
+            "Jornada": ["Jornada AM", "Jornada PM"],
+            "Venta": [venta_am, venta_pm],
+        })
+        if venta_total > 0:
+            ch_j = (
+                alt.Chart(df_j_plot)
+                .mark_bar(cornerRadiusEnd=4, color="#09293E", height=20)
+                .encode(
+                    y=alt.Y("Jornada:N", sort=None, title=None, axis=alt.Axis(labelAngle=0)),
+                    x=alt.X("Venta:Q", title=None, axis=alt.Axis(tickCount=3)),
+                    tooltip=["Jornada:N", alt.Tooltip("Venta:Q", format=",.0f")],
+                )
+                .properties(height=95)
+                .configure_view(strokeWidth=0)
+            )
+            st.altair_chart(ch_j, use_container_width=True)
+        else:
+            st.caption("Sin montos registrados por jornada en el período actual (AM: $0 · PM: $0).")
 
-    st.markdown("---")
-    st.markdown("##### 📸 Evidencias y Usuarios de Empaque")
-    if df_emp.empty:
-        st.info("Aún no hay registros de empaque guardados.")
-    else:
-        st.dataframe(df_emp, use_container_width=True, hide_index=True)
+        df_det_j = _safe_df(
+            """
+            SELECT COALESCE(fecha, '-') AS Fecha,
+                   COALESCE(NULLIF(TRIM(jornada), ''), 'AM') AS Jornada,
+                   COUNT(*) AS Facturas,
+                   COALESCE(SUM(total), 0) AS Venta
+            FROM pedidos
+            GROUP BY Fecha, Jornada
+            ORDER BY Fecha DESC
+            LIMIT 5
+            """
+        )
+        if not df_det_j.empty:
+            st.dataframe(df_det_j, use_container_width=True, hide_index=True, height=145)
 
+    with c_der:
+        st.markdown('<div class="nx-sec-title">Pedidos por Estado Operativo</div>', unsafe_allow_html=True)
+        df_est = _safe_df(
+            """
+            SELECT COALESCE(NULLIF(TRIM(estado_pedido), ''), 'SIN_ESTADO') AS Estado,
+                   COUNT(*) AS Pedidos,
+                   COALESCE(SUM(total), 0) AS Monto
+            FROM pedidos
+            GROUP BY Estado
+            ORDER BY Pedidos DESC
+            """
+        )
+        if df_est.empty:
+            df_est = pd.DataFrame({
+                "Estado": ["FACTURADO", "EN_RUTA", "ENTREGADO"],
+                "Pedidos": [0, 0, 0],
+                "Monto": [0.0, 0.0, 0.0],
+            })
+        if float(pd.to_numeric(df_est["Pedidos"], errors="coerce").fillna(0).sum()) > 0:
+            ch_e = (
+                alt.Chart(df_est)
+                .mark_bar(cornerRadiusEnd=4, color="#1F6AFF", height=20)
+                .encode(
+                    y=alt.Y("Estado:N", sort="-x", title=None, axis=alt.Axis(labelAngle=0)),
+                    x=alt.X("Pedidos:Q", title=None, axis=alt.Axis(tickCount=3)),
+                    tooltip=["Estado:N", "Pedidos:Q", alt.Tooltip("Monto:Q", format=",.0f")],
+                )
+                .properties(height=95)
+                .configure_view(strokeWidth=0)
+            )
+            st.altair_chart(ch_e, use_container_width=True)
+        else:
+            st.caption("Sin pedidos activos en transición en este momento.")
+        st.dataframe(df_est, use_container_width=True, hide_index=True, height=145)
 
+    # Fila 3: 3 bloques compactos de control
+    b1, b2, b3 = st.columns(3)
+    with b1:
+        st.markdown(
+            '<div class="nx-mini-box"><div class="nx-mini-lbl">Inventario Valorizado</div>'
+            '<div class="nx-mini-val">$0</div>'
+            '<div class="nx-mini-sub">Bodega y Estantería · Sin registros</div></div>',
+            unsafe_allow_html=True,
+        )
+    with b2:
+        st.markdown(
+            f'<div class="nx-mini-box"><div class="nx-mini-lbl">Devoluciones</div>'
+            f'<div class="nx-mini-val">{dev_aprob + dev_rech} und</div>'
+            f'<div class="nx-mini-sub">Aprobadas: {dev_aprob} · Rechazadas: {dev_rech}</div></div>',
+            unsafe_allow_html=True,
+        )
+    with b3:
+        pend_emp = max(total_pedidos - empaques_reg, 0)
+        st.markdown(
+            f'<div class="nx-mini-box"><div class="nx-mini-lbl">Evidencias de Empaque</div>'
+            f'<div class="nx-mini-val">{empaques_reg} / {total_pedidos}</div>'
+            f'<div class="nx-mini-sub">Pendientes por registrar: {pend_emp}</div></div>',
+            unsafe_allow_html=True,
+        )
+
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
 def normalizar_clave_estacion(clave: str) -> str:
     val = (clave or "").strip().upper()
     alias = {
