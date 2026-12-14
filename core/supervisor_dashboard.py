@@ -42,6 +42,96 @@ def _cargar_inventario_df():
     return pd.concat(dfs, ignore_index=True)
 
 
+def _normalizar_estado_pedido(val) -> str:
+    est = " ".join(str(val or "").strip().upper().split())
+    if not est or est in ("NAN", "NONE", "NULL", "NAT"):
+        return "SIN_ESTADO"
+    reemplazos = {
+        "ENTREGADA": "ENTREGADO",
+        "DEVUELTA": "DEVUELTO",
+        "FACTURADA": "FACTURADO",
+        "EN RUTA": "EN_RUTA",
+    }
+    return reemplazos.get(est, est)
+
+
+def cargar_pedidos_unificados_supervisor() -> pd.DataFrame:
+    """
+    Combina `pedidos` de SQLite local y la hoja `Facturas` de Google Sheets
+    sin duplicar por `numero_factura`, normalizando estados, fechas, montos y jornada.
+    """
+    cols_std = [
+        "numero_factura", "cliente", "domiciliario", "estado", "metodo_pago",
+        "valor_total", "total_unidades", "fecha_creacion", "fecha_despacho",
+        "fecha_entrega", "jornada",
+    ]
+    df_sql = pd.DataFrame()
+    db_main = Path("data/nextura_control.db")
+    if db_main.exists():
+        try:
+            conn = sqlite3.connect(db_main)
+            df_sql = pd.read_sql_query("SELECT * FROM pedidos", conn)
+            conn.close()
+        except Exception:
+            df_sql = pd.DataFrame()
+
+    df_sh_norm = pd.DataFrame()
+    try:
+        sh, err = sheets_sync.get_spreadsheet_client()
+        if sh and not err:
+            recs = sh.worksheet("Facturas").get_all_records()
+            if recs:
+                df_sh = pd.DataFrame(recs)
+                col_fac = next((c for c in df_sh.columns if str(c).strip().lower() in ("factura", "numero_factura")), None)
+                col_cli = next((c for c in df_sh.columns if str(c).strip().lower() == "cliente"), None)
+                col_dom = next((c for c in df_sh.columns if str(c).strip().lower() == "domiciliario"), None)
+                col_est = next((c for c in df_sh.columns if str(c).strip().lower() in ("estado", "estado_pedido")), None)
+                col_mp = next((c for c in df_sh.columns if str(c).strip().lower() in ("medio pago", "metodo_pago", "medio_pago")), None)
+                col_val = next((c for c in df_sh.columns if str(c).strip().lower() in ("valor", "valor_total", "total")), None)
+                col_und = next((c for c in df_sh.columns if str(c).strip().lower() in ("unidades", "total_unidades")), None)
+                col_fec = next((c for c in df_sh.columns if str(c).strip().lower() in ("fecha", "fecha_creacion")), None)
+                col_ent = next((c for c in df_sh.columns if str(c).strip().lower() in ("fecha entrega", "fecha_entrega")), None)
+                col_jor = next((c for c in df_sh.columns if str(c).strip().lower() == "jornada"), None)
+
+                df_sh_norm = pd.DataFrame({
+                    "numero_factura": df_sh[col_fac] if col_fac else "",
+                    "cliente": df_sh[col_cli] if col_cli else "",
+                    "domiciliario": df_sh[col_dom] if col_dom else "",
+                    "estado": df_sh[col_est] if col_est else "FACTURADO",
+                    "metodo_pago": df_sh[col_mp] if col_mp else "EFECTIVO",
+                    "valor_total": _num(df_sh[col_val]) if col_val else 0.0,
+                    "total_unidades": pd.to_numeric(df_sh[col_und], errors="coerce").fillna(0).astype(int) if col_und else 0,
+                    "fecha_creacion": df_sh[col_fec] if col_fec else "",
+                    "fecha_despacho": "",
+                    "fecha_entrega": df_sh[col_ent] if col_ent else "",
+                    "jornada": df_sh[col_jor] if col_jor else "AM",
+                })
+    except Exception:
+        df_sh_norm = pd.DataFrame()
+
+    frames = []
+    for df_part in (df_sql, df_sh_norm):
+        if df_part is not None and not df_part.empty:
+            tmp = df_part.copy()
+            for c in cols_std:
+                if c not in tmp.columns:
+                    tmp[c] = "" if c not in ("valor_total", "total_unidades") else 0
+            tmp["numero_factura"] = tmp["numero_factura"].astype(str).str.strip().str.upper()
+            tmp = tmp[tmp["numero_factura"] != ""]
+            tmp["estado"] = tmp["estado"].apply(_normalizar_estado_pedido)
+            tmp["valor_total"] = _num(tmp["valor_total"])
+            tmp["jornada"] = tmp["jornada"].apply(_normalizar_jornada_limpia)
+            frames.append(tmp[cols_std])
+
+    if not frames:
+        return pd.DataFrame(columns=cols_std)
+
+    df_all = pd.concat(frames, ignore_index=True)
+    # SQLite va primero; drop_duplicates conserva la versión local más reciente y agrega las de Sheets faltantes
+    df_all = df_all.drop_duplicates(subset=["numero_factura"], keep="first").reset_index(drop=True)
+    return df_all
+
+
 def _cargar_movimientos_df():
     dfs = []
     try:
@@ -56,13 +146,19 @@ def _cargar_movimientos_df():
     except Exception:
         pass
 
+    df_ped_unif = cargar_pedidos_unificados_supervisor()
+    if not df_ped_unif.empty:
+        df_ped_unif = df_ped_unif.copy()
+        df_ped_unif["_origen_tabla"] = "pedidos"
+        dfs.append(df_ped_unif)
+
     db_main = Path("data/nextura_control.db")
     if db_main.exists():
         try:
             conn = sqlite3.connect(db_main)
             cur = conn.cursor()
             for (t,) in cur.execute("SELECT name FROM sqlite_master WHERE type='table'"):
-                if t not in ("usuarios", "sqlite_sequence"):
+                if t not in ("usuarios", "sqlite_sequence", "pedidos"):
                     df_t = pd.read_sql_query(f"SELECT * FROM {t}", conn)
                     if not df_t.empty:
                         df_t["_origen_tabla"] = t
@@ -524,6 +620,7 @@ def render_tablero_supervisor():
     if "_render_analitica_financiera_supervisor" in globals():
         _render_analitica_financiera_supervisor(df_mov_f, jornada_sel)
 
+    _render_estados_operativos_supervisor(jornada_sel)
     _render_analitica_domiciliarios_supervisor(jornada_sel)
 
     tab_est, tab_mov, tab_alertas = st.tabs(["Estaciones Operativas", "Detalle de Movimientos", "Control y Excepciones"])
@@ -601,42 +698,67 @@ def _normalizar_domi_sup(val) -> str:
     return mapa.get(clean, "Otros")
 
 
+def _render_estados_operativos_supervisor(jornada_sel: str = "Todas") -> None:
+    """Resumen de Pedidos por Estado Operativo usando SQLite + respaldo Google Sheets Facturas."""
+    st.markdown("#### 📦 Pedidos por Estado Operativo")
+    df_ped = cargar_pedidos_unificados_supervisor()
+    if not df_ped.empty and jornada_sel in ("AM", "PM"):
+        df_ped = df_ped[df_ped["jornada"] == jornada_sel]
+
+    estados_base = ["FACTURADO", "EN_RUTA", "ENTREGADO", "DEVUELTO"]
+    if df_ped.empty:
+        df_est = pd.DataFrame({
+            "Estado": estados_base,
+            "Pedidos": [0, 0, 0, 0],
+            "Monto": [0.0, 0.0, 0.0, 0.0],
+        })
+    else:
+        grp = (
+            df_ped.groupby("estado", as_index=False)
+            .agg(Pedidos=("numero_factura", "count"), Monto=("valor_total", "sum"))
+            .rename(columns={"estado": "Estado"})
+        )
+        filas_est = []
+        vistos = set()
+        for eb in estados_base:
+            sub = grp[grp["Estado"] == eb]
+            filas_est.append({
+                "Estado": eb,
+                "Pedidos": int(sub["Pedidos"].sum()) if not sub.empty else 0,
+                "Monto": float(sub["Monto"].sum()) if not sub.empty else 0.0,
+            })
+            vistos.add(eb)
+        for _, r in grp.iterrows():
+            if r["Estado"] not in vistos:
+                filas_est.append({
+                    "Estado": r["Estado"],
+                    "Pedidos": int(r["Pedidos"]),
+                    "Monto": float(r["Monto"]),
+                })
+        df_est = pd.DataFrame(filas_est)
+
+    total_est_row = {
+        "Estado": "Total Pedidos",
+        "Pedidos": int(df_est["Pedidos"].sum()),
+        "Monto": float(df_est["Monto"].sum()),
+    }
+    st.markdown(
+        _tabla_ejecutiva_html(
+            df_est,
+            ["Estado", "Pedidos", "Monto"],
+            {"Estado": "text", "Pedidos": "int", "Monto": "money"},
+            total_row=total_est_row,
+        ),
+        unsafe_allow_html=True,
+    )
+
+
 def _render_analitica_domiciliarios_supervisor(jornada_sel: str = "Todas") -> None:
     """Analítica aislada por perfil estándar (Domiciliario 1..4) y consolidado general."""
     st.markdown("#### 🛵 Analítica por Domiciliario (Perfiles Estandarizados)")
     perfiles = ["Domiciliario 1", "Domiciliario 2", "Domiciliario 3", "Domiciliario 4"]
 
-    db_main = Path("data/nextura_control.db")
-    df_ped = pd.DataFrame()
-    if db_main.exists():
-        try:
-            conn = sqlite3.connect(db_main)
-            df_ped = pd.read_sql_query("SELECT * FROM pedidos", conn)
-            conn.close()
-        except Exception:
-            df_ped = pd.DataFrame()
-
-    # Si SQLite local está vacío, consultar la pestaña "Facturas" en Google Sheets como respaldo
-    if df_ped.empty:
-        try:
-            sh, err = sheets_sync.get_spreadsheet_client()
-            if sh and not err:
-                recs = sh.worksheet("Facturas").get_all_records()
-                if recs:
-                    df_sh = pd.DataFrame(recs)
-                    df_ped = pd.DataFrame({
-                        "numero_factura": df_sh.get("Factura", ""),
-                        "cliente": df_sh.get("Cliente", ""),
-                        "domiciliario": df_sh.get("Domiciliario", ""),
-                        "estado": df_sh.get("Estado", ""),
-                        "metodo_pago": df_sh.get("Medio Pago", "EFECTIVO"),
-                        "valor_total": _num(df_sh.get("Valor", 0.0)),
-                        "fecha_creacion": df_sh.get("Fecha", ""),
-                        "fecha_entrega": df_sh.get("Fecha Entrega", ""),
-                        "jornada": df_sh.get("Jornada", "AM"),
-                    })
-        except Exception:
-            pass
+    df_ped = cargar_pedidos_unificados_supervisor()
 
     if not df_ped.empty and jornada_sel in ("AM", "PM") and "jornada" in df_ped.columns:
         df_ped = df_ped[df_ped["jornada"].apply(_normalizar_jornada_limpia) == jornada_sel]
@@ -644,13 +766,7 @@ def _render_analitica_domiciliarios_supervisor(jornada_sel: str = "Todas") -> No
     if not df_ped.empty:
         df_ped = df_ped.copy()
         df_ped["_domi_std"] = df_ped.get("domiciliario", pd.Series("", index=df_ped.index)).apply(_normalizar_domi_sup)
-        df_ped["_estado_up"] = (
-            df_ped.get("estado", pd.Series("", index=df_ped.index))
-            .astype(str)
-            .str.strip()
-            .str.upper()
-            .replace({"ENTREGADA": "ENTREGADO", "DEVUELTA": "DEVUELTO"})
-        )
+        df_ped["_estado_up"] = df_ped.get("estado", pd.Series("", index=df_ped.index)).apply(_normalizar_estado_pedido)
         df_ped["_mp_up"] = df_ped.get("metodo_pago", pd.Series("", index=df_ped.index)).astype(str).str.strip().str.upper()
         df_ped["_val"] = pd.to_numeric(df_ped.get("valor_total", 0.0), errors="coerce").fillna(0.0)
 

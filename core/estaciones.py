@@ -1857,36 +1857,33 @@ def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) 
         except Exception:
             return default
 
-    total_pedidos = int(_safe_val("SELECT COUNT(*) FROM pedidos", default=0))
+    from core.supervisor_dashboard import cargar_pedidos_unificados_supervisor
+    df_ped_sup = cargar_pedidos_unificados_supervisor()
+
+    total_pedidos = int(len(df_ped_sup))
     dev_aprob = int(_safe_val("SELECT COALESCE(SUM(cantidad), 0) FROM devoluciones WHERE UPPER(COALESCE(estado, '')) LIKE '%APROB%'", default=0))
     dev_rech = int(_safe_val("SELECT COALESCE(SUM(cantidad), 0) FROM devoluciones WHERE UPPER(COALESCE(estado, '')) LIKE '%RECH%'", default=0))
     empaques_reg = int(_safe_val("SELECT COUNT(*) FROM evidencias_empaque", default=0))
-
-    df_jornada = _safe_df(
-        """
-        SELECT COALESCE(NULLIF(TRIM(jornada), ''), 'AM') AS Jornada,
-               COUNT(*) AS Pedidos,
-               COALESCE(SUM(total), 0) AS Venta
-        FROM pedidos
-        GROUP BY COALESCE(NULLIF(TRIM(jornada), ''), 'AM')
-        """
-    )
 
     venta_am = 0.0
     venta_pm = 0.0
     ped_am = 0
     ped_pm = 0
-    if not df_jornada.empty:
-        for _, r in df_jornada.iterrows():
-            j_txt = str(r["Jornada"]).upper()
-            val_j = float(pd.to_numeric(r["Venta"], errors="coerce") or 0.0)
-            cnt_j = int(pd.to_numeric(r["Pedidos"], errors="coerce") or 0)
-            if "PM" in j_txt:
-                venta_pm += val_j
-                ped_pm += cnt_j
-            else:
-                venta_am += val_j
-                ped_am += cnt_j
+    df_det_j = pd.DataFrame(columns=["Fecha", "Jornada", "Facturas", "Venta"])
+    if not df_ped_sup.empty:
+        df_j_tmp = df_ped_sup.copy()
+        df_j_tmp["Fecha"] = df_j_tmp["fecha_creacion"].astype(str).str.slice(0, 10).replace("", "-")
+        df_j_tmp["Jornada"] = df_j_tmp["jornada"].astype(str).str.strip().str.upper()
+        venta_am = float(df_j_tmp[df_j_tmp["Jornada"] == "AM"]["valor_total"].sum())
+        venta_pm = float(df_j_tmp[df_j_tmp["Jornada"] == "PM"]["valor_total"].sum())
+        ped_am = int((df_j_tmp["Jornada"] == "AM").sum())
+        ped_pm = int((df_j_tmp["Jornada"] == "PM").sum())
+        df_det_j = (
+            df_j_tmp.groupby(["Fecha", "Jornada"], as_index=False)
+            .agg(Facturas=("numero_factura", "count"), Venta=("valor_total", "sum"))
+            .sort_values("Fecha", ascending=False)
+            .head(5)
+        )
 
     venta_total = venta_am + venta_pm
 
@@ -1939,34 +1936,19 @@ def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) 
         else:
             st.caption("Sin montos registrados por jornada en el período actual (AM: $0 · PM: $0).")
 
-        df_det_j = _safe_df(
-            """
-            SELECT COALESCE(fecha, '-') AS Fecha,
-                   COALESCE(NULLIF(TRIM(jornada), ''), 'AM') AS Jornada,
-                   COUNT(*) AS Facturas,
-                   COALESCE(SUM(total), 0) AS Venta
-            FROM pedidos
-            GROUP BY Fecha, Jornada
-            ORDER BY Fecha DESC
-            LIMIT 5
-            """
-        )
         if not df_det_j.empty:
             st.dataframe(df_det_j, use_container_width=True, hide_index=True, height=145)
 
     with c_der:
         st.markdown('<div class="nx-sec-title">Pedidos por Estado Operativo</div>', unsafe_allow_html=True)
-        df_est = _safe_df(
-            """
-            SELECT COALESCE(NULLIF(TRIM(estado_pedido), ''), 'SIN_ESTADO') AS Estado,
-                   COUNT(*) AS Pedidos,
-                   COALESCE(SUM(total), 0) AS Monto
-            FROM pedidos
-            GROUP BY Estado
-            ORDER BY Pedidos DESC
-            """
-        )
-        if df_est.empty:
+        if not df_ped_sup.empty:
+            df_est = (
+                df_ped_sup.groupby("estado", as_index=False)
+                .agg(Pedidos=("numero_factura", "count"), Monto=("valor_total", "sum"))
+                .rename(columns={"estado": "Estado"})
+                .sort_values("Pedidos", ascending=False)
+            )
+        else:
             df_est = pd.DataFrame({
                 "Estado": ["FACTURADO", "EN_RUTA", "ENTREGADO"],
                 "Pedidos": [0, 0, 0],
