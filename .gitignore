@@ -12,3 +12,5 @@ data/evidencias/*.png
 .streamlit/secrets.toml
 *.json
 *.bak
+*.bak_*
+backups_internos/

@@ -6,6 +6,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from core.database import init_db
+from core.sheets_sync import restaurar_desde_sheets_si_vacio
 from core.auth import (
     CREDENCIALES_ESTACIONES,
     verificar_credenciales,
@@ -292,8 +293,11 @@ def _render_encabezado_estacion():
 
 
 def main():
-    # 1. Asegurar base de datos inicializada
+    # 1. Asegurar base de datos inicializada y restaurar desde Google Sheets antes de renderizar
     init_db()
+    if "sheets_restaurado" not in st.session_state:
+        restaurar_desde_sheets_si_vacio()
+        st.session_state["sheets_restaurado"] = True
 
     # 2. Control de Acceso: Si no está autenticado, renderizar pantalla de Login
     if not st.session_state.get("autenticado", False):
@@ -349,11 +353,6 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-from core.sheets_sync import restaurar_desde_sheets_si_vacio
-if "sheets_restaurado" not in st.session_state:
-    restaurar_desde_sheets_si_vacio()
-    st.session_state["sheets_restaurado"] = True
 
 
 if "CREDENCIALES_ESTACIONES" in globals() and isinstance(CREDENCIALES_ESTACIONES, dict):

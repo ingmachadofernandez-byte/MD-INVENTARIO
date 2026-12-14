@@ -126,19 +126,6 @@ def _normalizar_ubicacion_oficial(val) -> str:
     return mapa.get(up, s)
 
 
-def _normalizar_jornada_limpia(val) -> str:
-    if val is None:
-        return "Sin jornada"
-    s = str(val).strip().upper()
-    if not s or s in ("NAN", "NONE", "NULL", "NAT"):
-        return "Sin jornada"
-    if "AM" in s:
-        return "AM"
-    if "PM" in s:
-        return "PM"
-    return s
-
-
 def _normalizar_ubicacion_autorizada(val):
     UBICACIONES_AUTORIZADAS = ["EST-1", "EST 2", "EST-3", "EST 4", "BOD 1", "BOD 2", "CASA DULFAI"]
     if val is None:
