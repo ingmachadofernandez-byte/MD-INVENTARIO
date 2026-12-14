@@ -789,6 +789,7 @@ def _extraer_texto_factura_ocr(imagen_bytes: bytes) -> dict:
         "valor_total": 0.0,
         "metodo_pago": "",
         "ocr_activo": False,
+        "ocr_error": "",
         "vision_ia": False,
         "vision_modelo": "",
         "vision_error": "",
@@ -811,9 +812,9 @@ def _extraer_texto_factura_ocr(imagen_bytes: bytes) -> dict:
             res["telefono"] = ia_res.get("telefono") or ""
             res["valor_total"] = float(ia_res.get("valor") or 0.0)
         else:
-            res["vision_error"] = str(ia_res.get("motivo") or "")
+            res["vision_error"] = str(ia_res.get("motivo") or "")[:180]
     except Exception as exc_ia:
-        res["vision_error"] = str(exc_ia)[:120]
+        res["vision_error"] = str(exc_ia)[:180]
 
     try:
         import io
@@ -862,8 +863,8 @@ def _extraer_texto_factura_ocr(imagen_bytes: bytes) -> dict:
                     if not txt and cand_txt.strip():
                         txt = cand_txt
                 res["ocr_activo"] = True
-            except Exception:
-                pass
+            except Exception as exc_ocr:
+                res["ocr_error"] = str(exc_ocr)[:180]
 
         txt_clean = txt.strip()
         if txt_clean:
@@ -951,8 +952,9 @@ def _extraer_texto_factura_ocr(imagen_bytes: bytes) -> dict:
                     res["legible"] = True
             except Exception:
                 pass
-    except Exception:
-        pass
+    except Exception as exc_img:
+        if not res["ocr_error"]:
+            res["ocr_error"] = str(exc_img)[:180]
 
     return res
 
@@ -1088,15 +1090,13 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
                 st.success(f"{motor_lbl}: datos prellenados ({', '.join(detectados)}). Verifica o completa lo que falte.")
             elif ocr_info.get("vision_ia"):
                 st.warning("Visión IA (Gemini) analizó la foto pero salió borrosa o sin campos legibles. Toma otra foto con buena luz o digita los datos.")
-            elif ocr_info.get("vision_error"):
-                st.warning(
-                    f"Visión IA no respondió ({ocr_info['vision_error']}) y el respaldo OCR no detectó texto claro. "
-                    "Puedes digitar los datos manualmente."
-                )
-            elif ocr_info.get("ocr_activo"):
-                st.warning("Respaldo OCR activo, pero no detectó texto legible en la foto. Toma otra foto con buena luz o digita los datos.")
             else:
-                st.info("Foto guardada como evidencia. Visión IA/OCR no disponible; puedes digitar los datos manualmente.")
+                st.warning("No se pudieron extraer campos automáticamente. Puedes digitar o completar los datos manualmente.")
+
+            if ocr_info.get("vision_error"):
+                st.caption(f"Diagnóstico Visión IA: {str(ocr_info['vision_error'])[:180]}")
+            if ocr_info.get("ocr_error"):
+                st.caption(f"Diagnóstico OCR: {str(ocr_info['ocr_error'])[:180]}")
         else:
             _ruta_img = ""
 
@@ -1198,7 +1198,7 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
             + ("fecha_creacion ASC" if has_creacion else "numero_factura ASC")
         )
         pedidos_ruta = pd.read_sql_query(
-            f"SELECT {', '.join(sel_cols)} FROM pedidos WHERE TRIM(UPPER(COALESCE(domiciliario, ''))) IN ({domi_placeholders}) AND estado IN ('EN_RUTA', 'ENTREGADO', 'DEVUELTO') {order_by}",
+            f"SELECT {', '.join(sel_cols)} FROM pedidos WHERE TRIM(UPPER(COALESCE(domiciliario, ''))) IN ({domi_placeholders}) AND TRIM(UPPER(COALESCE(estado, ''))) IN ('EN_RUTA', 'ENTREGADO', 'ENTREGADA', 'DEVUELTO', 'DEVUELTA') {order_by}",
             conn,
             params=domi_aliases,
         )
@@ -1220,10 +1220,25 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
         if col_opt not in pedidos_ruta.columns:
             pedidos_ruta[col_opt] = default_val
 
+    if not pedidos_ruta.empty:
+        pedidos_ruta["estado"] = (
+            pedidos_ruta["estado"].astype(str).str.strip().str.upper()
+            .replace({"ENTREGADA": "ENTREGADO", "DEVUELTA": "DEVUELTO"})
+        )
+
     total_despachados = len(pedidos_ruta)
     entregados = int((pedidos_ruta["estado"] == "ENTREGADO").sum())
     devueltos = int((pedidos_ruta["estado"] == "DEVUELTO").sum())
     pendientes = int((pedidos_ruta["estado"] == "EN_RUTA").sum())
+
+    if "ruta_flash_msg" in st.session_state:
+        _f_tipo, _f_txt = st.session_state.pop("ruta_flash_msg")
+        if _f_tipo == "success":
+            st.success(_f_txt)
+        elif _f_tipo == "warning":
+            st.warning(_f_txt)
+        else:
+            st.error(_f_txt)
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Despachados", total_despachados)
@@ -1340,38 +1355,86 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
 
                 with col_acc:
                     if st.button("✅ Marcar ENTREGADO", key=f"btn_ent_{num_fac}", type="primary", use_container_width=True):
-                        tiempos_cache.setdefault(num_fac, {})["fin"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        ahora_ent = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        tiempos_cache.setdefault(num_fac, {})["fin"] = ahora_ent
                         ok_ent = False
+                        err_ent = ""
+                        ped_upd = None
                         try:
-                            res = marcar_pedido_entregado_ruta(num_fac, usuario)
-                            ok_ent = bool(res[0]) if isinstance(res, tuple) else bool(res)
-                        except Exception:
+                            res = marcar_pedido_entregado_ruta(num_fac, domi_activo)
+                            if isinstance(res, tuple):
+                                ok_ent = bool(res[0])
+                                err_ent = str(res[1] or "")
+                                ped_upd = res[2] if len(res) > 2 else None
+                            else:
+                                ok_ent = bool(res)
+                        except Exception as exc_ent:
                             ok_ent = False
+                            err_ent = str(exc_ent)
 
                         if not ok_ent:
                             c_upd = get_connection()
                             try:
                                 cols_p = [r["name"] for r in c_upd.execute("PRAGMA table_info(pedidos)").fetchall()]
-                                if "fecha_entrega" in cols_p:
+                                if "fecha_entrega" in cols_p and "hora_entrega" in cols_p:
                                     c_upd.execute(
-                                        "UPDATE pedidos SET estado = 'ENTREGADO', fecha_entrega = ? WHERE numero_factura = ?",
-                                        (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), num_fac),
+                                        "UPDATE pedidos SET estado = 'ENTREGADO', fecha_entrega = ?, hora_entrega = ? WHERE TRIM(UPPER(numero_factura)) = TRIM(UPPER(?))",
+                                        (ahora_ent, ahora_ent[11:19], num_fac),
+                                    )
+                                elif "fecha_entrega" in cols_p:
+                                    c_upd.execute(
+                                        "UPDATE pedidos SET estado = 'ENTREGADO', fecha_entrega = ? WHERE TRIM(UPPER(numero_factura)) = TRIM(UPPER(?))",
+                                        (ahora_ent, num_fac),
                                     )
                                 else:
-                                    c_upd.execute("UPDATE pedidos SET estado = 'ENTREGADO' WHERE numero_factura = ?", (num_fac,))
-                                c_upd.commit()
-                                ok_ent = True
+                                    c_upd.execute(
+                                        "UPDATE pedidos SET estado = 'ENTREGADO' WHERE TRIM(UPPER(numero_factura)) = TRIM(UPPER(?))",
+                                        (num_fac,),
+                                    )
+                                if c_upd.total_changes > 0:
+                                    c_upd.commit()
+                                    ok_ent = True
+                                else:
+                                    err_ent = f"No se encontró la factura {num_fac} en SQLite."
+                            except Exception as exc_fb:
+                                c_upd.rollback()
+                                ok_ent = False
+                                err_ent = str(exc_fb)
                             finally:
                                 c_upd.close()
 
                         if ok_ent:
+                            sync_ok = False
+                            sync_msg = ""
                             try:
-                                sincronizar_todo_a_sheets()
-                            except Exception:
-                                pass
+                                sync_ok, sync_msg = sincronizar_factura_a_sheets(
+                                    numero_factura=num_fac,
+                                    cliente=(ped_upd or {}).get("cliente", cliente_txt),
+                                    despacho=(ped_upd or {}).get("oleada", desp_ped or jornada),
+                                    domiciliario=(ped_upd or {}).get("domiciliario", domi_activo),
+                                    total_unidades=int((ped_upd or {}).get("total_unidades") or und_ped),
+                                    valor_total=float((ped_upd or {}).get("valor_total") or val_ped),
+                                    metodo_pago=(ped_upd or {}).get("metodo_pago", mpago_ped),
+                                    estado="ENTREGADO",
+                                    usuario=domi_activo,
+                                    direccion=(ped_upd or {}).get("direccion", dir_txt),
+                                    telefono=(ped_upd or {}).get("telefono", str(ped.get("telefono") or "")),
+                                    jornada=(ped_upd or {}).get("jornada", jornada),
+                                    fecha_entrega=(ped_upd or {}).get("fecha_entrega", ahora_ent),
+                                )
+                            except Exception as exc_sh:
+                                sync_ok = False
+                                sync_msg = str(exc_sh)
+
                             ScanEngine.play_feedback_sound("OK", enabled=sonido_activo)
-                            st.success(f"Factura {num_fac} marcada como ENTREGADA.")
+                            if sync_ok:
+                                st.session_state["ruta_flash_msg"] = ("success", f"Factura {num_fac} marcada como ENTREGADA y sincronizada con Sheets.")
+                            else:
+                                st.session_state["ruta_flash_msg"] = ("warning", f"Factura {num_fac} marcada como ENTREGADA en base local. Aviso Sheets: {sync_msg}")
                             st.rerun()
+                        else:
+                            ScanEngine.play_feedback_sound("ERROR", enabled=sonido_activo)
+                            st.error(f"Error al marcar entrega de {num_fac}: {err_ent}")
 
                     with st.expander("↩️ Marcar DEVUELTO / Novedad", expanded=False):
                         motivo_sel = st.selectbox(

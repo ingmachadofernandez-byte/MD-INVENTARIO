@@ -616,13 +616,41 @@ def _render_analitica_domiciliarios_supervisor(jornada_sel: str = "Todas") -> No
         except Exception:
             df_ped = pd.DataFrame()
 
+    # Si SQLite local está vacío, consultar la pestaña "Facturas" en Google Sheets como respaldo
+    if df_ped.empty:
+        try:
+            sh, err = sheets_sync.get_spreadsheet_client()
+            if sh and not err:
+                recs = sh.worksheet("Facturas").get_all_records()
+                if recs:
+                    df_sh = pd.DataFrame(recs)
+                    df_ped = pd.DataFrame({
+                        "numero_factura": df_sh.get("Factura", ""),
+                        "cliente": df_sh.get("Cliente", ""),
+                        "domiciliario": df_sh.get("Domiciliario", ""),
+                        "estado": df_sh.get("Estado", ""),
+                        "metodo_pago": df_sh.get("Medio Pago", "EFECTIVO"),
+                        "valor_total": _num(df_sh.get("Valor", 0.0)),
+                        "fecha_creacion": df_sh.get("Fecha", ""),
+                        "fecha_entrega": df_sh.get("Fecha Entrega", ""),
+                        "jornada": df_sh.get("Jornada", "AM"),
+                    })
+        except Exception:
+            pass
+
     if not df_ped.empty and jornada_sel in ("AM", "PM") and "jornada" in df_ped.columns:
         df_ped = df_ped[df_ped["jornada"].apply(_normalizar_jornada_limpia) == jornada_sel]
 
     if not df_ped.empty:
         df_ped = df_ped.copy()
         df_ped["_domi_std"] = df_ped.get("domiciliario", pd.Series("", index=df_ped.index)).apply(_normalizar_domi_sup)
-        df_ped["_estado_up"] = df_ped.get("estado", pd.Series("", index=df_ped.index)).astype(str).str.strip().str.upper()
+        df_ped["_estado_up"] = (
+            df_ped.get("estado", pd.Series("", index=df_ped.index))
+            .astype(str)
+            .str.strip()
+            .str.upper()
+            .replace({"ENTREGADA": "ENTREGADO", "DEVUELTA": "DEVUELTO"})
+        )
         df_ped["_mp_up"] = df_ped.get("metodo_pago", pd.Series("", index=df_ped.index)).astype(str).str.strip().str.upper()
         df_ped["_val"] = pd.to_numeric(df_ped.get("valor_total", 0.0), errors="coerce").fillna(0.0)
 
