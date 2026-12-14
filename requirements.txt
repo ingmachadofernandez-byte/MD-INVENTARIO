@@ -6,3 +6,4 @@ pyzbar>=0.1.9
 pytesseract>=0.3.10
 gspread>=6.0.0
 google-auth>=2.0.0
+requests>=2.31.0

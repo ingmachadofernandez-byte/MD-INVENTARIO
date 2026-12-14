@@ -776,9 +776,9 @@ def render_estacion_4_cierre(usuario: str, jornada: str, sonido_activo: bool) ->
 
 def _extraer_texto_factura_ocr(imagen_bytes: bytes) -> dict:
     """
-    Preprocesa la foto móvil (rotación EXIF, escala de grises, autocontraste y nitidez),
-    intenta lectura de código de barras/QR y OCR (pytesseract), y consulta ScanEngine
-    si identifica una factura existente para prellenar los campos editables.
+    Extrae datos de una foto de factura usando Visión IA (Gemini) como motor principal,
+    con respaldo seguro de código de barras/QR (pyzbar), OCR local (pytesseract) y
+    búsqueda en SQLite vía ScanEngine.
     """
     res = {
         "texto_crudo": "",
@@ -789,10 +789,26 @@ def _extraer_texto_factura_ocr(imagen_bytes: bytes) -> dict:
         "valor_total": 0.0,
         "metodo_pago": "",
         "ocr_activo": False,
+        "vision_ia": False,
         "legible": False,
     }
     if not imagen_bytes:
         return res
+
+    # 1. Intentar Visión IA (Gemini) primero
+    try:
+        ia_res = ScanEngine.extraer_factura_con_gemini(imagen_bytes)
+        if ia_res.get("activo"):
+            res["vision_ia"] = True
+            res["ocr_activo"] = True
+            res["legible"] = bool(ia_res.get("legible"))
+            res["numero_factura"] = ia_res.get("nro_factura") or ""
+            res["cliente"] = ia_res.get("cliente") or ""
+            res["direccion"] = ia_res.get("direccion") or ""
+            res["telefono"] = ia_res.get("telefono") or ""
+            res["valor_total"] = float(ia_res.get("valor") or 0.0)
+    except Exception:
+        pass
 
     try:
         import io
@@ -807,83 +823,91 @@ def _extraer_texto_factura_ocr(imagen_bytes: bytes) -> dict:
         img_gris = ImageOps.grayscale(img)
         img_proc = ImageOps.autocontrast(img_gris).filter(ImageFilter.SHARPEN)
 
-        # 1. Intentar código de barras/QR si pyzbar está disponible
-        try:
-            from pyzbar.pyzbar import decode as _pyzbar_decode
-            for im_try in (img_proc, img_gris):
-                cods = _pyzbar_decode(im_try)
-                if cods:
-                    raw_code = cods[0].data.decode("utf-8", errors="ignore").strip().upper()
-                    if raw_code:
-                        res["numero_factura"] = raw_code
-                        break
-        except Exception:
-            pass
-
-        # 2. Intentar OCR de texto con pytesseract
-        txt = ""
-        try:
-            import pytesseract
+        # 2. Respaldo código de barras/QR si falta número de factura
+        if not res["numero_factura"]:
             try:
-                txt = pytesseract.image_to_string(img_proc, lang="spa+eng", config="--psm 6") or ""
+                from pyzbar.pyzbar import decode as _pyzbar_decode
+                for im_try in (img_proc, img_gris):
+                    cods = _pyzbar_decode(im_try)
+                    if cods:
+                        raw_code = cods[0].data.decode("utf-8", errors="ignore").strip().upper()
+                        if raw_code:
+                            res["numero_factura"] = raw_code
+                            break
             except Exception:
-                txt = pytesseract.image_to_string(img_proc, config="--psm 6") or ""
-            res["ocr_activo"] = True
-        except Exception:
-            res["ocr_activo"] = False
+                pass
+
+        # 3. Respaldo OCR local (pytesseract) si Visión IA no estuvo disponible o faltan campos
+        necesita_ocr_local = (not res["vision_ia"]) or (
+            not res["numero_factura"] and not res["cliente"] and res["valor_total"] <= 0
+        )
+        txt = ""
+        if necesita_ocr_local:
+            try:
+                import pytesseract
+                try:
+                    txt = pytesseract.image_to_string(img_proc, lang="spa+eng", config="--psm 6") or ""
+                except Exception:
+                    txt = pytesseract.image_to_string(img_proc, config="--psm 6") or ""
+                res["ocr_activo"] = True
+            except Exception:
+                pass
 
         txt_clean = txt.strip()
-        res["texto_crudo"] = txt_clean
-        res["legible"] = len(txt_clean) >= 6 or bool(res["numero_factura"])
-
         if txt_clean:
+            res["texto_crudo"] = txt_clean
+            res["legible"] = res["legible"] or len(txt_clean) >= 6
             txt_up = txt_clean.upper()
 
             if not res["numero_factura"]:
                 m_fac = re.search(
-                    r"(?:FACTURA(?:\s*ELECTR[ÓO]NICA)?|FAC|PED|N[°O]\.?)\s*[:\-#]?\s*([A-Z0-9]{2,6}[\-]?\d{2,10}|\d{4,10})",
+                    r"(?:FACTURA(?:\s*ELECTR[ÓO]NICA)?|FE|FAC|PED|N[°O]\.?)\s*[:\-#]?\s*([A-Z]{1,5}\s*\-?\s*\d{2,10}|\d{4,10})",
                     txt_up,
                 )
                 if m_fac:
-                    res["numero_factura"] = m_fac.group(1).strip()
+                    res["numero_factura"] = " ".join(m_fac.group(1).split())
 
-            m_cli = re.search(
-                r"(?:CLIENTE|RAZ[ÓO]N\s*SOCIAL|SE[ÑN]OR(?:ES)?|DROGUER[ÍI]A)\s*[:\-]\s*([^\n\r]{3,70})",
-                txt_clean,
-                re.IGNORECASE,
-            )
-            if m_cli:
-                res["cliente"] = " ".join(m_cli.group(1).split()).strip(" .,-:")
+            if not res["cliente"]:
+                m_cli = re.search(
+                    r"(?:CLIENTE|RAZ[ÓO]N\s*SOCIAL|SE[ÑN]OR(?:ES)?|DROGUER[ÍI]A)\s*[:\-]\s*([^\n\r]{3,70})",
+                    txt_clean,
+                    re.IGNORECASE,
+                )
+                if m_cli:
+                    res["cliente"] = " ".join(m_cli.group(1).split()).strip(" .,-:")
 
-            m_dir = re.search(
-                r"(?:DIR(?:ECCI[ÓO]N)?|BARRIO|UBICACI[ÓO]N)\s*[:\-]\s*([^\n\r]{4,90})",
-                txt_clean,
-                re.IGNORECASE,
-            )
-            if m_dir:
-                res["direccion"] = " ".join(m_dir.group(1).split()).strip(" .,-:")
+            if not res["direccion"]:
+                m_dir = re.search(
+                    r"(?:DIR(?:ECCI[ÓO]N)?|BARRIO|UBICACI[ÓO]N)\s*[:\-]\s*([^\n\r]{4,90})",
+                    txt_clean,
+                    re.IGNORECASE,
+                )
+                if m_dir:
+                    res["direccion"] = " ".join(m_dir.group(1).split()).strip(" .,-:")
 
-            m_tel = re.search(
-                r"(?:TEL(?:[ÉE]FONO)?|CEL(?:ULAR)?|WHATSAPP|WSP)\s*[:\-]?\s*([0-9\-\s]{7,15})",
-                txt_clean,
-                re.IGNORECASE,
-            )
-            if m_tel:
-                res["telefono"] = re.sub(r"\D+", "", m_tel.group(1))[:12]
-            else:
-                m_cel = re.search(r"\b(3\d{9})\b", re.sub(r"[\s\-]", "", txt_clean))
-                if m_cel:
-                    res["telefono"] = m_cel.group(1)
+            if not res["telefono"]:
+                m_tel = re.search(
+                    r"(?:TEL(?:[ÉE]FONO)?|CEL(?:ULAR)?|WHATSAPP|WSP)\s*[:\-]?\s*([0-9\-\s]{7,15})",
+                    txt_clean,
+                    re.IGNORECASE,
+                )
+                if m_tel:
+                    res["telefono"] = re.sub(r"\D+", "", m_tel.group(1))[:12]
+                else:
+                    m_cel = re.search(r"\b(3\d{9})\b", re.sub(r"[\s\-]", "", txt_clean))
+                    if m_cel:
+                        res["telefono"] = m_cel.group(1)
 
-            m_tot = re.search(
-                r"(?:TOTAL\s*(?:A\s*PAGAR|FACTURA|NETO|GENERAL)?)\s*[:\$]?\s*([0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]{4,9})",
-                txt_up,
-            )
-            if m_tot:
-                try:
-                    res["valor_total"] = float(m_tot.group(1).replace(".", "").replace(",", ""))
-                except ValueError:
-                    pass
+            if res["valor_total"] <= 0:
+                m_tot = re.search(
+                    r"(?:TOTAL\s*(?:A\s*PAGAR|FACTURA|NETO|GENERAL)?)\s*[:\$]?\s*([0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]{4,9})",
+                    txt_up,
+                )
+                if m_tot:
+                    try:
+                        res["valor_total"] = float(m_tot.group(1).replace(".", "").replace(",", ""))
+                    except ValueError:
+                        pass
 
             if res["valor_total"] <= 0:
                 nums = re.findall(r"\$?\s*([0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]{4,9})", txt_clean)
@@ -899,7 +923,7 @@ def _extraer_texto_factura_ocr(imagen_bytes: bytes) -> dict:
                 if vals:
                     res["valor_total"] = max(vals)
 
-        # 3. Enriquecer desde SQLite vía ScanEngine si la factura ya existe
+        # 4. Enriquecer desde SQLite vía ScanEngine si la factura ya existe
         if res["numero_factura"]:
             try:
                 lookup = ScanEngine.classify_and_lookup(res["numero_factura"])
@@ -1048,24 +1072,25 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
                 ) if val
             ]
             if detectados:
-                st.success(f"Datos prellenados automáticamente ({', '.join(detectados)}). Verifica o completa lo que falte.")
+                motor_lbl = "Visión IA" if ocr_info.get("vision_ia") else "OCR"
+                st.success(f"{motor_lbl}: datos prellenados ({', '.join(detectados)}). Verifica o completa lo que falte.")
             elif ocr_info.get("ocr_activo"):
-                st.warning("No se detectó texto legible en la foto (imagen borrosa, con reflejo o sin enfoque). Toma otra foto con buena luz o digita los datos.")
+                st.warning("La foto salió borrosa o sin texto legible. Toma otra foto con buena luz o digita los datos manualmente.")
             else:
-                st.info("Foto guardada como evidencia. El motor OCR no está disponible en este entorno; completa los campos manualmente.")
+                st.info("Foto guardada como evidencia. Visión IA/OCR no disponible en este entorno; puedes digitar los datos manualmente.")
         else:
             _ruta_img = ""
 
-        fac_ocr = st.text_input("N.° de Factura", placeholder="Ej: FAC-1050", key="domi_ocr_fac")
-        cli_ocr = st.text_input("Cliente", placeholder="Nombre del cliente", key="domi_ocr_cli")
-        dir_ocr = st.text_input("Dirección / Barrio", placeholder="Dirección en la factura", key="domi_ocr_dir")
+        fac_ocr = st.text_input("N.° de Factura", placeholder="Ej: FE 28054", key="domi_ocr_fac")
+        cli_ocr = st.text_input("Cliente", placeholder="Nombre del cliente / droguería", key="domi_ocr_cli")
+        dir_ocr = st.text_input("Dirección / Barrio", placeholder="Dirección de entrega", key="domi_ocr_dir")
         tel_ocr = st.text_input("Teléfono / WhatsApp", placeholder="Ej: 3101234567", key="domi_ocr_tel")
         val_ocr = st.number_input("Valor ($)", min_value=0.0, step=1000.0, format="%.0f", key="domi_ocr_val")
         mp_ocr = st.selectbox("Medio de pago", ["Efectivo", "Nequi / Transferencia", "Ya Pagado", "Datáfono"], key="domi_ocr_mp")
 
         if st.button("Guardar Bolsa en Ruta", key="domi_btn_guardar_bolsa", use_container_width=True):
-            if not fac_ocr.strip() or not cli_ocr.strip():
-                st.warning("Ingresa al menos el N.° de Factura y el Cliente.")
+            if not fac_ocr.strip() and not cli_ocr.strip():
+                st.warning("Ingresa al menos el N.° de Factura o el Cliente para guardar la bolsa.")
             else:
                 try:
                     import sqlite3 as _sq
@@ -1073,8 +1098,8 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
                     _ahora = _dt2.now().strftime("%Y-%m-%d %H:%M:%S")
                     _jor = "PM" if _dt2.now().hour >= 13 else "AM"
                     _domi_sel = domi_activo
-                    _fac_clean = fac_ocr.strip().upper()
-                    _cli_clean = cli_ocr.strip()
+                    _fac_clean = fac_ocr.strip().upper() or f"BOL-{_dt2.now().strftime('%H%M%S')}"
+                    _cli_clean = cli_ocr.strip() or "Cliente por confirmar"
                     _dir_clean = dir_ocr.strip() or "Sin dirección"
                     _tel_clean = tel_ocr.strip()
                     _c = _sq.connect("data/nextura_control.db")
