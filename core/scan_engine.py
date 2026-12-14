@@ -180,11 +180,40 @@ class ScanEngine:
             print(f"[ScanEngine Log Error] {e}")
 
     @staticmethod
+    def _obtener_gemini_api_key() -> str:
+        """Busca GEMINI_API_KEY / GOOGLE_API_KEY en st.secrets (raíz y subsecciones) y os.environ."""
+        nombres = ("GEMINI_API_KEY", "gemini_api_key", "GOOGLE_API_KEY", "google_api_key")
+        try:
+            # 1. Raíz de st.secrets
+            for k in nombres:
+                val = st.secrets.get(k)
+                if val and str(val).strip():
+                    return str(val).strip()
+            # 2. Subsecciones de st.secrets (ej. [gemini], [google], [api], etc.)
+            for sec_key in st.secrets:
+                sec_val = st.secrets.get(sec_key)
+                if isinstance(sec_val, dict) or hasattr(sec_val, "get"):
+                    for k in nombres + ("api_key", "key"):
+                        try:
+                            sub = sec_val.get(k)
+                            if sub and str(sub).strip():
+                                return str(sub).strip()
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+
+        for k in nombres:
+            val = os.environ.get(k)
+            if val and str(val).strip():
+                return str(val).strip()
+        return ""
+
+    @staticmethod
     def extraer_factura_con_gemini(imagen_bytes: bytes) -> Dict[str, Any]:
         """
-        Extrae datos de una foto de factura usando Gemini Vision (REST API).
-        Retorna dict con `activo`, `legible`, `nro_factura`, `cliente`, `direccion`, `telefono`, `valor`.
-        Si no hay API key o falla la red, retorna `activo=False` para fallback seguro.
+        Extrae datos de una foto de factura usando Visión IA (Gemini: SDK `google-genai`
+        con respaldo REST API), rotando automáticamente según EXIF antes de analizar.
         """
         res: Dict[str, Any] = {
             "activo": False,
@@ -195,34 +224,18 @@ class ScanEngine:
             "telefono": "",
             "valor": 0.0,
             "motivo": "",
+            "modelo": "",
         }
         if not imagen_bytes:
             res["motivo"] = "imagen_vacia"
             return res
 
-        api_key = ""
-        try:
-            api_key = str(
-                st.secrets.get("GEMINI_API_KEY")
-                or st.secrets.get("gemini_api_key")
-                or st.secrets.get("GOOGLE_API_KEY")
-                or ""
-            ).strip()
-        except Exception:
-            api_key = ""
+        api_key = ScanEngine._obtener_gemini_api_key()
         if not api_key:
-            api_key = str(
-                os.environ.get("GEMINI_API_KEY")
-                or os.environ.get("GOOGLE_API_KEY")
-                or ""
-            ).strip()
-
-        if not api_key:
-            res["motivo"] = "sin_api_key"
+            res["motivo"] = "sin_api_key: GEMINI_API_KEY no encontrada en st.secrets ni entorno"
             return res
 
         try:
-            import requests
             from PIL import Image, ImageOps
 
             img = Image.open(io.BytesIO(imagen_bytes))
@@ -231,67 +244,131 @@ class ScanEngine:
                 img = img.convert("RGB")
             img.thumbnail((1600, 1600))
             buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=85, optimize=True)
-            img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-
-            prompt = (
-                "Analiza esta foto de una factura o tirilla de entrega en Colombia. "
-                "Extrae exactamente los siguientes campos en JSON válido:\n"
-                '- "nro_factura": número o código de factura (ej. "FE 28054", "FAC-1050"), o "" si no es visible.\n'
-                '- "cliente": nombre o razón social del cliente/droguería, o "" si no es visible.\n'
-                '- "direccion": dirección o barrio de entrega, o "" si no es visible.\n'
-                '- "telefono": número de teléfono o celular (solo dígitos), o "" si no es visible.\n'
-                '- "valor": valor total a pagar como número (sin puntos ni signos $, ej. 145000), o 0 si no es visible.\n'
-                '- "legible": true si la imagen permite leer datos de la factura, false si está borrosa o ilegible.'
-            )
-
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
-            payload = {
-                "contents": [
-                    {
-                        "parts": [
-                            {"text": prompt},
-                            {"inline_data": {"mime_type": "image/jpeg", "data": img_b64}},
-                        ]
-                    }
-                ],
-                "generationConfig": {
-                    "temperature": 0.1,
-                    "responseMimeType": "application/json",
-                },
-            }
-            resp = requests.post(url, json=payload, timeout=15)
-            if resp.status_code != 200:
-                res["motivo"] = f"http_{resp.status_code}"
-                return res
-
-            data = resp.json()
-            text_out = (
-                data.get("candidates", [{}])[0]
-                .get("content", {})
-                .get("parts", [{}])[0]
-                .get("text", "")
-            ).strip()
-            if not text_out:
-                res["motivo"] = "respuesta_vacia"
-                return res
-
-            # Limpiar posibles bloques markdown ```json
-            text_out = re.sub(r"^```(?:json)?\s*|\s*```$", "", text_out, flags=re.IGNORECASE | re.DOTALL).strip()
-            parsed = json.loads(text_out)
-
-            res["activo"] = True
-            res["legible"] = bool(parsed.get("legible", True))
-            res["nro_factura"] = str(parsed.get("nro_factura") or "").strip().upper()
-            res["cliente"] = " ".join(str(parsed.get("cliente") or "").split()).strip()
-            res["direccion"] = " ".join(str(parsed.get("direccion") or "").split()).strip()
-            res["telefono"] = re.sub(r"\D+", "", str(parsed.get("telefono") or ""))[:12]
-            try:
-                val_raw = str(parsed.get("valor") or 0).replace("$", "").replace(",", "").strip()
-                res["valor"] = max(0.0, float(val_raw or 0))
-            except Exception:
-                res["valor"] = 0.0
-            return res
+            img.save(buf, format="JPEG", quality=88, optimize=True)
+            img_jpeg = buf.getvalue()
         except Exception as exc:
-            res["motivo"] = f"error:{exc}"
+            res["motivo"] = f"error_imagen:{exc}"
             return res
+
+        prompt = (
+            "Analiza esta foto de una factura o tirilla de entrega en Colombia (puede estar rotada). "
+            "Extrae exactamente los siguientes campos en JSON válido:\n"
+            '- "nro_factura": número o código de factura (ej. "FE 28054", "FAC-1050"), o "" si no es visible.\n'
+            '- "cliente": nombre o razón social del cliente/droguería, o "" si no es visible.\n'
+            '- "direccion": dirección o barrio de entrega, o "" si no es visible.\n'
+            '- "telefono": número de teléfono o celular (solo dígitos), o "" si no es visible.\n'
+            '- "valor": valor total a pagar como número (sin puntos ni signos $, ej. 145000), o 0 si no es visible.\n'
+            '- "legible": true si la imagen permite leer datos de la factura, false si está borrosa o ilegible.'
+        )
+
+        modelos_vision = ("gemini-2.5-flash", "gemini-2.0-flash")
+        ultimo_error = ""
+
+        # 1. Intentar con SDK oficial google-genai
+        try:
+            from google import genai
+            from google.genai import types
+
+            client = genai.Client(api_key=api_key)
+            for mod in modelos_vision:
+                try:
+                    response = client.models.generate_content(
+                        model=mod,
+                        contents=[
+                            types.Part.from_bytes(data=img_jpeg, mime_type="image/jpeg"),
+                            prompt,
+                        ],
+                        config=types.GenerateContentConfig(
+                            temperature=0.1,
+                            response_mime_type="application/json",
+                        ),
+                    )
+                    text_out = (getattr(response, "text", None) or "").strip()
+                    if not text_out:
+                        ultimo_error = f"{mod}: respuesta_vacia"
+                        continue
+                    text_out = re.sub(r"^```(?:json)?\s*|\s*```$", "", text_out, flags=re.IGNORECASE | re.DOTALL).strip()
+                    parsed = json.loads(text_out)
+                    res["activo"] = True
+                    res["modelo"] = mod
+                    res["legible"] = bool(parsed.get("legible", True))
+                    res["nro_factura"] = str(parsed.get("nro_factura") or "").strip().upper()
+                    res["cliente"] = " ".join(str(parsed.get("cliente") or "").split()).strip()
+                    res["direccion"] = " ".join(str(parsed.get("direccion") or "").split()).strip()
+                    res["telefono"] = re.sub(r"\D+", "", str(parsed.get("telefono") or ""))[:12]
+                    try:
+                        val_raw = str(parsed.get("valor") or 0).replace("$", "").replace(",", "").strip()
+                        res["valor"] = max(0.0, float(val_raw or 0))
+                    except Exception:
+                        res["valor"] = 0.0
+                    return res
+                except Exception as exc_mod:
+                    ultimo_error = f"{mod}: {str(exc_mod)[:140]}"
+                    continue
+        except ImportError:
+            ultimo_error = "sdk_no_instalado"
+        except Exception as exc_sdk:
+            ultimo_error = f"sdk: {str(exc_sdk)[:140]}"
+
+        # 2. Respaldo directo por REST API (requests)
+        try:
+            import requests
+
+            img_b64 = base64.b64encode(img_jpeg).decode("ascii")
+            for mod in modelos_vision:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{mod}:generateContent?key={api_key}"
+                payload = {
+                    "contents": [
+                        {
+                            "parts": [
+                                {"text": prompt},
+                                {"inline_data": {"mime_type": "image/jpeg", "data": img_b64}},
+                            ]
+                        }
+                    ],
+                    "generationConfig": {
+                        "temperature": 0.1,
+                        "responseMimeType": "application/json",
+                    },
+                }
+                resp = requests.post(url, json=payload, timeout=20)
+                if resp.status_code != 200:
+                    try:
+                        err_msg = resp.json().get("error", {}).get("message", "")[:120]
+                    except Exception:
+                        err_msg = resp.text[:120]
+                    ultimo_error = f"{mod} HTTP {resp.status_code}: {err_msg}"
+                    continue
+
+                data = resp.json()
+                text_out = (
+                    data.get("candidates", [{}])[0]
+                    .get("content", {})
+                    .get("parts", [{}])[0]
+                    .get("text", "")
+                ).strip()
+                if not text_out:
+                    ultimo_error = f"{mod}: respuesta_vacia"
+                    continue
+
+                text_out = re.sub(r"^```(?:json)?\s*|\s*```$", "", text_out, flags=re.IGNORECASE | re.DOTALL).strip()
+                parsed = json.loads(text_out)
+
+                res["activo"] = True
+                res["modelo"] = mod
+                res["legible"] = bool(parsed.get("legible", True))
+                res["nro_factura"] = str(parsed.get("nro_factura") or "").strip().upper()
+                res["cliente"] = " ".join(str(parsed.get("cliente") or "").split()).strip()
+                res["direccion"] = " ".join(str(parsed.get("direccion") or "").split()).strip()
+                res["telefono"] = re.sub(r"\D+", "", str(parsed.get("telefono") or ""))[:12]
+                try:
+                    val_raw = str(parsed.get("valor") or 0).replace("$", "").replace(",", "").strip()
+                    res["valor"] = max(0.0, float(val_raw or 0))
+                except Exception:
+                    res["valor"] = 0.0
+                return res
+        except Exception as exc_rest:
+            ultimo_error = f"rest: {str(exc_rest)[:140]}"
+
+        res["motivo"] = ultimo_error or "error_desconocido"
+        return res

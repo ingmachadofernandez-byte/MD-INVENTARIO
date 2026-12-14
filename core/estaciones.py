@@ -790,6 +790,8 @@ def _extraer_texto_factura_ocr(imagen_bytes: bytes) -> dict:
         "metodo_pago": "",
         "ocr_activo": False,
         "vision_ia": False,
+        "vision_modelo": "",
+        "vision_error": "",
         "legible": False,
     }
     if not imagen_bytes:
@@ -800,6 +802,7 @@ def _extraer_texto_factura_ocr(imagen_bytes: bytes) -> dict:
         ia_res = ScanEngine.extraer_factura_con_gemini(imagen_bytes)
         if ia_res.get("activo"):
             res["vision_ia"] = True
+            res["vision_modelo"] = ia_res.get("modelo") or "gemini"
             res["ocr_activo"] = True
             res["legible"] = bool(ia_res.get("legible"))
             res["numero_factura"] = ia_res.get("nro_factura") or ""
@@ -807,8 +810,10 @@ def _extraer_texto_factura_ocr(imagen_bytes: bytes) -> dict:
             res["direccion"] = ia_res.get("direccion") or ""
             res["telefono"] = ia_res.get("telefono") or ""
             res["valor_total"] = float(ia_res.get("valor") or 0.0)
-    except Exception:
-        pass
+        else:
+            res["vision_error"] = str(ia_res.get("motivo") or "")
+    except Exception as exc_ia:
+        res["vision_error"] = str(exc_ia)[:120]
 
     try:
         import io
@@ -845,10 +850,17 @@ def _extraer_texto_factura_ocr(imagen_bytes: bytes) -> dict:
         if necesita_ocr_local:
             try:
                 import pytesseract
-                try:
-                    txt = pytesseract.image_to_string(img_proc, lang="spa+eng", config="--psm 6") or ""
-                except Exception:
-                    txt = pytesseract.image_to_string(img_proc, config="--psm 6") or ""
+                for angulo in (0, 90, 270):
+                    im_rot = img_proc.rotate(angulo, expand=True) if angulo else img_proc
+                    try:
+                        cand_txt = pytesseract.image_to_string(im_rot, lang="spa+eng", config="--psm 6") or ""
+                    except Exception:
+                        cand_txt = pytesseract.image_to_string(im_rot, config="--psm 6") or ""
+                    if len(cand_txt.strip()) >= 8:
+                        txt = cand_txt
+                        break
+                    if not txt and cand_txt.strip():
+                        txt = cand_txt
                 res["ocr_activo"] = True
             except Exception:
                 pass
@@ -1072,12 +1084,19 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
                 ) if val
             ]
             if detectados:
-                motor_lbl = "Visión IA" if ocr_info.get("vision_ia") else "OCR"
+                motor_lbl = f"Visión IA ({ocr_info.get('vision_modelo') or 'Gemini'})" if ocr_info.get("vision_ia") else "OCR respaldo"
                 st.success(f"{motor_lbl}: datos prellenados ({', '.join(detectados)}). Verifica o completa lo que falte.")
+            elif ocr_info.get("vision_ia"):
+                st.warning("Visión IA (Gemini) analizó la foto pero salió borrosa o sin campos legibles. Toma otra foto con buena luz o digita los datos.")
+            elif ocr_info.get("vision_error"):
+                st.warning(
+                    f"Visión IA no respondió ({ocr_info['vision_error']}) y el respaldo OCR no detectó texto claro. "
+                    "Puedes digitar los datos manualmente."
+                )
             elif ocr_info.get("ocr_activo"):
-                st.warning("La foto salió borrosa o sin texto legible. Toma otra foto con buena luz o digita los datos manualmente.")
+                st.warning("Respaldo OCR activo, pero no detectó texto legible en la foto. Toma otra foto con buena luz o digita los datos.")
             else:
-                st.info("Foto guardada como evidencia. Visión IA/OCR no disponible en este entorno; puedes digitar los datos manualmente.")
+                st.info("Foto guardada como evidencia. Visión IA/OCR no disponible; puedes digitar los datos manualmente.")
         else:
             _ruta_img = ""
 
