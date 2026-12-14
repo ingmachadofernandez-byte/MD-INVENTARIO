@@ -247,7 +247,7 @@ class ScanEngine:
             img.save(buf, format="JPEG", quality=88, optimize=True)
             img_jpeg = buf.getvalue()
         except Exception as exc:
-            res["motivo"] = f"error_imagen:{exc}"
+            res["motivo"] = f"error_imagen:{str(exc)[:165]}"[:180]
             return res
 
         prompt = (
@@ -261,7 +261,7 @@ class ScanEngine:
             '- "legible": true si la imagen permite leer datos de la factura, false si está borrosa o ilegible.'
         )
 
-        modelos_vision = ("gemini-2.5-flash", "gemini-2.0-flash")
+        modelos_vision = ("gemini-3.8-flash", "gemini-2.5-flash")
         ultimo_error = ""
 
         # 1. Intentar con SDK oficial google-genai
@@ -303,12 +303,12 @@ class ScanEngine:
                         res["valor"] = 0.0
                     return res
                 except Exception as exc_mod:
-                    ultimo_error = f"{mod}: {str(exc_mod)[:140]}"
+                    ultimo_error = f"{mod}: {str(exc_mod)}"[:180]
                     continue
         except ImportError:
             ultimo_error = "sdk_no_instalado"
         except Exception as exc_sdk:
-            ultimo_error = f"sdk: {str(exc_sdk)[:140]}"
+            ultimo_error = f"sdk: {str(exc_sdk)}"[:180]
 
         # 2. Respaldo directo por REST API (requests)
         try:
@@ -334,10 +334,10 @@ class ScanEngine:
                 resp = requests.post(url, json=payload, timeout=20)
                 if resp.status_code != 200:
                     try:
-                        err_msg = resp.json().get("error", {}).get("message", "")[:120]
+                        err_msg = resp.json().get("error", {}).get("message", "")
                     except Exception:
-                        err_msg = resp.text[:120]
-                    ultimo_error = f"{mod} HTTP {resp.status_code}: {err_msg}"
+                        err_msg = resp.text
+                    ultimo_error = f"{mod} HTTP {resp.status_code}: {err_msg}"[:180]
                     continue
 
                 data = resp.json()
@@ -368,7 +368,7 @@ class ScanEngine:
                     res["valor"] = 0.0
                 return res
         except Exception as exc_rest:
-            ultimo_error = f"rest: {str(exc_rest)[:140]}"
+            ultimo_error = f"rest: {str(exc_rest)}"[:180]
 
-        res["motivo"] = ultimo_error or "error_desconocido"
+        res["motivo"] = (ultimo_error or "error_desconocido")[:180]
         return res
