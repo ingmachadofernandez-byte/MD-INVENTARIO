@@ -1989,8 +1989,15 @@ def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) 
         unsafe_allow_html=True,
     )
 
-    st.markdown("### Resumen Gerencial")
-    st.caption("Consolidado ejecutivo de operación: ventas por jornada, estados de pedidos y control.")
+    st.markdown("### Resumen Gerencial de Supervisión")
+    st.caption("Control ejecutivo de operación: ventas por jornada, desempeño por domiciliario, usuarios y trazabilidad.")
+
+    col_f_jor, col_f_dom = st.columns([1, 1.5])
+    with col_f_jor:
+        jornada_sup_f = st.selectbox("Jornada", ["Todas", "AM", "PM"], index=0, key="sup_main_jornada_f")
+    with col_f_dom:
+        domis_sup_opts = ["Todos"] + obtener_domiciliarios_activos_sheets()
+        domi_sup_f = st.selectbox("Domiciliario", domis_sup_opts, index=0, key="sup_main_domi_f")
 
     db_path = Path("data/nextura_control.db")
     conn = None
@@ -2018,8 +2025,13 @@ def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) 
         except Exception:
             return default
 
-    from core.supervisor_dashboard import cargar_pedidos_unificados_supervisor
+    from core.supervisor_dashboard import (
+        cargar_pedidos_unificados_supervisor,
+        _render_analitica_domiciliarios_supervisor,
+    )
     df_ped_sup = cargar_pedidos_unificados_supervisor()
+    if not df_ped_sup.empty and jornada_sup_f in ("AM", "PM"):
+        df_ped_sup = df_ped_sup[df_ped_sup["jornada"].astype(str).str.strip().str.upper() == jornada_sup_f]
 
     total_pedidos = int(len(df_ped_sup))
     dev_aprob = int(_safe_val("SELECT COALESCE(SUM(cantidad), 0) FROM devoluciones WHERE UPPER(COALESCE(estado, '')) LIKE '%APROB%'", default=0))
@@ -2164,10 +2176,13 @@ def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) 
             pass
 
     st.divider()
+    _render_analitica_domiciliarios_supervisor(jornada_sup_f, domi_filtro=domi_sup_f, mostrar_tarjetas=True)
+
+    st.divider()
     tab_adm, tab_bit, tab_rutas = st.tabs([
-        "👥 Usuarios y Módulos",
-        "🧾 Trazabilidad por Responsable",
-        "🛵 Rutas y Domiciliarios",
+        "Usuarios y Módulos",
+        "Trazabilidad por Responsable",
+        "Rutas y Domiciliarios",
     ])
 
     with tab_adm:

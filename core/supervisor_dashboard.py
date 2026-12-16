@@ -396,6 +396,9 @@ def render_tablero_supervisor():
     opciones_filtro_ubic = ["Todas"] + UBICACIONES_AUTORIZADAS
     with f2:
         ubic_sel = st.selectbox("Ubicación / Estación", opciones_filtro_ubic, index=0, key="sup_ger_ubic_v3")
+    with f3:
+        domis_opts_tab = ["Todos"] + sheets_sync.obtener_domiciliarios_activos_sheets()
+        domi_sel_tab = st.selectbox("Domiciliario", domis_opts_tab, index=0, key="sup_ger_domi_v3")
 
     df_inv_f = df_inv_auth.copy()
     if not df_inv_f.empty and ubic_sel != "Todas":
@@ -621,7 +624,7 @@ def render_tablero_supervisor():
         _render_analitica_financiera_supervisor(df_mov_f, jornada_sel)
 
     _render_estados_operativos_supervisor(jornada_sel)
-    _render_analitica_domiciliarios_supervisor(jornada_sel)
+    _render_analitica_domiciliarios_supervisor(jornada_sel, domi_filtro=domi_sel_tab)
 
     tab_est, tab_mov, tab_alertas = st.tabs(["Estaciones Operativas", "Detalle de Movimientos", "Control y Excepciones"])
 
@@ -675,32 +678,56 @@ def _fmt_duracion_prom(segundos: float) -> str:
     return f"{segs}s"
 
 
-def _normalizar_domi_sup(val) -> str:
+def _normalizar_domi_sup(val, usuarios_map: dict | None = None) -> str:
     clean = " ".join(str(val or "").strip().upper().split())
+    if not clean:
+        return "Sin asignar"
     mapa = {
-        "DOMICILIARIO 1": "Domiciliario 1",
-        "DOMICILIARIO1": "Domiciliario 1",
-        "DOMI 1": "Domiciliario 1",
-        "FERNANDO": "Domiciliario 1",
-        "DOMICILIARIO 2": "Domiciliario 2",
-        "DOMICILIARIO2": "Domiciliario 2",
-        "DOMI 2": "Domiciliario 2",
-        "JANNIER": "Domiciliario 2",
-        "DOMICILIARIO 3": "Domiciliario 3",
-        "DOMICILIARIO3": "Domiciliario 3",
-        "DOMI 3": "Domiciliario 3",
-        "DAVID": "Domiciliario 3",
-        "DOMICILIARIO 4": "Domiciliario 4",
-        "DOMICILIARIO4": "Domiciliario 4",
-        "DOMI 4": "Domiciliario 4",
-        "LUCAS": "Domiciliario 4",
+        "DOMICILIARIO 1": "Fernando",
+        "DOMICILIARIO1": "Fernando",
+        "DOMI 1": "Fernando",
+        "DOMI_FERNANDO": "Fernando",
+        "FERNANDO": "Fernando",
+        "DOMICILIARIO 2": "Jonnier",
+        "DOMICILIARIO2": "Jonnier",
+        "DOMI 2": "Jonnier",
+        "DOMI_JONNIER": "Jonnier",
+        "JANNIER": "Jonnier",
+        "JONNIER": "Jonnier",
+        "DOMICILIARIO 3": "Domicilio 3",
+        "DOMICILIARIO3": "Domicilio 3",
+        "DOMI 3": "Domicilio 3",
+        "DOMI_3": "Domicilio 3",
+        "DOMICILIO 3": "Domicilio 3",
+        "DAVID": "Domicilio 3",
     }
-    return mapa.get(clean, "Otros")
+    if usuarios_map:
+        mapa.update(usuarios_map)
+    if clean in mapa:
+        return mapa[clean]
+    return " ".join(str(val or "").strip().split())
+
+
+def _construir_mapa_domis_usuarios() -> dict:
+    """Construye mapa UPPER(usuario/nombre) -> nombre_completo para domiciliarios en Usuarios."""
+    mapa = {}
+    try:
+        for u in sheets_sync.leer_usuarios_sheets():
+            if str(u.get("estacion", "")).strip().lower() == "domiciliario":
+                nom = str(u.get("nombre_completo") or u.get("usuario") or "").strip()
+                usr = str(u.get("usuario") or "").strip()
+                if nom:
+                    mapa[" ".join(nom.upper().split())] = nom
+                    if usr:
+                        mapa[" ".join(usr.upper().split())] = nom
+    except Exception:
+        pass
+    return mapa
 
 
 def _render_estados_operativos_supervisor(jornada_sel: str = "Todas") -> None:
     """Resumen de Pedidos por Estado Operativo usando SQLite + respaldo Google Sheets Facturas."""
-    st.markdown("#### 📦 Pedidos por Estado Operativo")
+    st.markdown("#### Pedidos por Estado Operativo")
     df_ped = cargar_pedidos_unificados_supervisor()
     if not df_ped.empty and jornada_sel in ("AM", "PM"):
         df_ped = df_ped[df_ped["jornada"] == jornada_sel]
@@ -753,19 +780,46 @@ def _render_estados_operativos_supervisor(jornada_sel: str = "Todas") -> None:
     )
 
 
-def _render_analitica_domiciliarios_supervisor(jornada_sel: str = "Todas") -> None:
-    """Analítica aislada por perfil estándar (Domiciliario 1..4) y consolidado general."""
-    st.markdown("#### 🛵 Analítica por Domiciliario (Perfiles Estandarizados)")
-    perfiles = ["Domiciliario 1", "Domiciliario 2", "Domiciliario 3", "Domiciliario 4"]
+def _render_analitica_domiciliarios_supervisor(
+    jornada_sel: str = "Todas",
+    domi_filtro: str = "Todos",
+    mostrar_tarjetas: bool = True,
+) -> None:
+    """Analítica ejecutiva por domiciliario real (Fernando, Jonnier, Domicilio 3, etc.) y consolidado general."""
+    st.markdown("#### Desempeño y Recaudo por Domiciliario")
+    usuarios_map = _construir_mapa_domis_usuarios()
+    perfiles_base = sheets_sync.obtener_domiciliarios_activos_sheets()
 
     df_ped = cargar_pedidos_unificados_supervisor()
 
     if not df_ped.empty and jornada_sel in ("AM", "PM") and "jornada" in df_ped.columns:
         df_ped = df_ped[df_ped["jornada"].apply(_normalizar_jornada_limpia) == jornada_sel]
 
+    # Mapear responsable real desde Bitacora_Movimientos para entregas/novedades
+    resp_por_fac = {}
+    try:
+        for b in sheets_sync.leer_bitacora_movimientos_sheets():
+            acc = str(b.get("accion") or "").strip().upper()
+            if acc in ("ENTREGA_PEDIDO", "DEVOLUCION_NOVEDAD_RUTA", "CARGA_BOLSA_RUTA", "NOVEDAD_RUTA"):
+                fac_b = str(b.get("factura") or "").strip().upper()
+                resp_raw = str(b.get("nombre_responsable") or b.get("usuario") or "").strip()
+                if fac_b and resp_raw:
+                    norm_b = _normalizar_domi_sup(resp_raw, usuarios_map)
+                    if norm_b != "Sin asignar":
+                        resp_por_fac[fac_b] = norm_b
+    except Exception:
+        pass
+
     if not df_ped.empty:
         df_ped = df_ped.copy()
-        df_ped["_domi_std"] = df_ped.get("domiciliario", pd.Series("", index=df_ped.index)).apply(_normalizar_domi_sup)
+        domi_col = df_ped.get("domiciliario", pd.Series("", index=df_ped.index)).apply(
+            lambda v: _normalizar_domi_sup(v, usuarios_map)
+        )
+        fac_col = df_ped.get("numero_factura", pd.Series("", index=df_ped.index)).astype(str).str.strip().str.upper()
+        df_ped["_domi_std"] = [
+            resp_por_fac.get(f, d) if resp_por_fac.get(f) else d
+            for f, d in zip(fac_col, domi_col)
+        ]
         df_ped["_estado_up"] = df_ped.get("estado", pd.Series("", index=df_ped.index)).apply(_normalizar_estado_pedido)
         df_ped["_mp_up"] = df_ped.get("metodo_pago", pd.Series("", index=df_ped.index)).astype(str).str.strip().str.upper()
         df_ped["_val"] = pd.to_numeric(df_ped.get("valor_total", 0.0), errors="coerce").fillna(0.0)
@@ -777,9 +831,22 @@ def _render_analitica_domiciliarios_supervisor(jornada_sel: str = "Todas") -> No
     else:
         df_ped = pd.DataFrame(columns=["_domi_std", "_estado_up", "_mp_up", "_val", "_dur_seg"])
 
+    perfiles = list(perfiles_base)
+    if not df_ped.empty:
+        for d_extra in df_ped["_domi_std"].dropna().unique().tolist():
+            if d_extra not in perfiles and (d_extra != "Sin asignar" or len(df_ped[df_ped["_domi_std"] == "Sin asignar"]) > 0):
+                perfiles.append(d_extra)
+
+    if domi_filtro and domi_filtro != "Todos":
+        perfiles_vis = [p for p in perfiles if p == domi_filtro]
+        if not perfiles_vis:
+            perfiles_vis = [domi_filtro]
+    else:
+        perfiles_vis = perfiles
+
     filas = []
     durs_global = []
-    for perfil in perfiles:
+    for perfil in perfiles_vis:
         sub = df_ped[df_ped["_domi_std"] == perfil]
         bolsas = int(len(sub))
         ent_df = sub[sub["_estado_up"] == "ENTREGADO"]
@@ -814,19 +881,41 @@ def _render_analitica_domiciliarios_supervisor(jornada_sel: str = "Todas") -> No
             "Total Recaudado": tot_rec,
         })
 
+    if mostrar_tarjetas and filas:
+        tarjetas_principales = [f for f in filas if f["Domiciliario"] != "Sin asignar" or f["Bolsas"] > 0]
+        if tarjetas_principales:
+            cols_cards = st.columns(min(len(tarjetas_principales), 4))
+            for idx_c, item in enumerate(tarjetas_principales[:4]):
+                with cols_cards[idx_c]:
+                    st.markdown(
+                        f"""
+                        <div style="background:#FFFFFF;border:1px solid #E2E8F0;border-top:3px solid #1F6AFF;border-radius:10px;padding:12px 14px;margin-bottom:10px;">
+                            <div style="font-size:0.82rem;font-weight:700;color:#0B1C2D;">{item['Domiciliario']}</div>
+                            <div style="font-size:1.32rem;font-weight:700;color:#09293E;margin:4px 0;">${item['Total Recaudado']:,.0f}</div>
+                            <div style="font-size:0.75rem;color:#2E2E2E;">
+                                Bolsas: <b>{item['Bolsas']}</b> · Entregadas: <b style="color:#2FD1A2;">{item['Entregadas']}</b> · Dev: <b>{item['Devoluciones']}</b>
+                            </div>
+                            <div style="font-size:0.72rem;color:#3883A1;margin-top:3px;">
+                                Efec: ${item['Efectivo']:,.0f} · Transf: ${item['Nequi / Transf.']:,.0f}
+                            </div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+
     df_domis_res = pd.DataFrame(filas)
     prom_global = _fmt_duracion_prom(sum(durs_global) / len(durs_global)) if durs_global else "—"
     total_row_domi = {
         "Domiciliario": "Consolidado General",
-        "Bolsas": int(df_domis_res["Bolsas"].sum()),
-        "Entregadas": int(df_domis_res["Entregadas"].sum()),
-        "Devoluciones": int(df_domis_res["Devoluciones"].sum()),
+        "Bolsas": int(df_domis_res["Bolsas"].sum()) if not df_domis_res.empty else 0,
+        "Entregadas": int(df_domis_res["Entregadas"].sum()) if not df_domis_res.empty else 0,
+        "Devoluciones": int(df_domis_res["Devoluciones"].sum()) if not df_domis_res.empty else 0,
         "Tiempo Promedio": prom_global,
-        "Efectivo": float(df_domis_res["Efectivo"].sum()),
-        "Nequi / Transf.": float(df_domis_res["Nequi / Transf."].sum()),
-        "Ya Pagado": float(df_domis_res["Ya Pagado"].sum()),
-        "Datáfono": float(df_domis_res["Datáfono"].sum()),
-        "Total Recaudado": float(df_domis_res["Total Recaudado"].sum()),
+        "Efectivo": float(df_domis_res["Efectivo"].sum()) if not df_domis_res.empty else 0.0,
+        "Nequi / Transf.": float(df_domis_res["Nequi / Transf."].sum()) if not df_domis_res.empty else 0.0,
+        "Ya Pagado": float(df_domis_res["Ya Pagado"].sum()) if not df_domis_res.empty else 0.0,
+        "Datáfono": float(df_domis_res["Datáfono"].sum()) if not df_domis_res.empty else 0.0,
+        "Total Recaudado": float(df_domis_res["Total Recaudado"].sum()) if not df_domis_res.empty else 0.0,
     }
 
     cols_domi = [
