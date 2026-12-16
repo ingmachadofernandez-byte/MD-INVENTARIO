@@ -783,7 +783,7 @@ def _render_estados_operativos_supervisor(jornada_sel: str = "Todas") -> None:
 def _render_analitica_domiciliarios_supervisor(
     jornada_sel: str = "Todas",
     domi_filtro: str = "Todos",
-    mostrar_tarjetas: bool = True,
+    mostrar_tarjetas: bool = False,
 ) -> None:
     """Analítica ejecutiva por domiciliario real (Fernando, Jonnier, Domicilio 3, etc.) y consolidado general."""
     st.markdown("#### Desempeño y Recaudo por Domiciliario")
@@ -834,6 +834,8 @@ def _render_analitica_domiciliarios_supervisor(
     perfiles = list(perfiles_base)
     if not df_ped.empty:
         for d_extra in df_ped["_domi_std"].dropna().unique().tolist():
+            if str(d_extra).strip().lower() in ("carlos", "carlos (domiciliario)", "domi_carlos") and d_extra not in perfiles_base:
+                continue
             if d_extra not in perfiles and (d_extra != "Sin asignar" or len(df_ped[df_ped["_domi_std"] == "Sin asignar"]) > 0):
                 perfiles.append(d_extra)
 
@@ -880,28 +882,6 @@ def _render_analitica_domiciliarios_supervisor(
             "Datáfono": dataf,
             "Total Recaudado": tot_rec,
         })
-
-    if mostrar_tarjetas and filas:
-        tarjetas_principales = [f for f in filas if f["Domiciliario"] != "Sin asignar" or f["Bolsas"] > 0]
-        if tarjetas_principales:
-            cols_cards = st.columns(min(len(tarjetas_principales), 4))
-            for idx_c, item in enumerate(tarjetas_principales[:4]):
-                with cols_cards[idx_c]:
-                    st.markdown(
-                        f"""
-                        <div style="background:#FFFFFF;border:1px solid #E2E8F0;border-top:3px solid #1F6AFF;border-radius:10px;padding:12px 14px;margin-bottom:10px;">
-                            <div style="font-size:0.82rem;font-weight:700;color:#0B1C2D;">{item['Domiciliario']}</div>
-                            <div style="font-size:1.32rem;font-weight:700;color:#09293E;margin:4px 0;">${item['Total Recaudado']:,.0f}</div>
-                            <div style="font-size:0.75rem;color:#2E2E2E;">
-                                Bolsas: <b>{item['Bolsas']}</b> · Entregadas: <b style="color:#2FD1A2;">{item['Entregadas']}</b> · Dev: <b>{item['Devoluciones']}</b>
-                            </div>
-                            <div style="font-size:0.72rem;color:#3883A1;margin-top:3px;">
-                                Efec: ${item['Efectivo']:,.0f} · Transf: ${item['Nequi / Transf.']:,.0f}
-                            </div>
-                        </div>
-                        """,
-                        unsafe_allow_html=True,
-                    )
 
     df_domis_res = pd.DataFrame(filas)
     prom_global = _fmt_duracion_prom(sum(durs_global) / len(durs_global)) if durs_global else "—"

@@ -866,6 +866,31 @@ def inicializar_estructura_sheets() -> Tuple[bool, str]:
             USUARIOS_HEADERS,
             USUARIOS_INICIALES,
         )
+        # Limpieza automática de fila heredada domi_carlos / Carlos (Domiciliario) y respaldo de domiciliarios reales
+        try:
+            ws_u = spreadsheet.worksheet("Usuarios")
+            recs_u = ws_u.get_all_records()
+            filas_a_borrar = []
+            usuarios_existentes = set()
+            for idx_r, r_u in enumerate(recs_u, start=2):
+                u_key = str(r_u.get("usuario", "")).strip().lower()
+                n_key = str(r_u.get("nombre_completo", "")).strip().lower()
+                if u_key == "domi_carlos" or n_key in ("carlos (domiciliario)", "carlos"):
+                    filas_a_borrar.append(idx_r)
+                elif u_key:
+                    usuarios_existentes.add(u_key)
+            for row_idx in reversed(filas_a_borrar):
+                ws_u.delete_rows(row_idx)
+            faltantes_domi = [
+                fila for fila in USUARIOS_INICIALES
+                if fila[3] == "domiciliario" and fila[0].lower() not in usuarios_existentes
+            ]
+            if faltantes_domi:
+                ws_u.append_rows(faltantes_domi, value_input_option="USER_ENTERED")
+            if filas_a_borrar or faltantes_domi:
+                leer_usuarios_sheets.clear()
+        except Exception:
+            pass
         _asegurar_hoja_con_semilla(
             spreadsheet,
             "Config_Modulos",
@@ -1091,12 +1116,15 @@ DOMICILIARIOS_REALES_BASE: List[str] = ["Fernando", "Jonnier", "Domicilio 3"]
 
 
 def obtener_domiciliarios_activos_sheets() -> List[str]:
-    """Retorna la lista de domiciliarios activos desde Usuarios (incluyendo Fernando, Jonnier y Domicilio 3)."""
+    """Retorna la lista de domiciliarios activos desde Usuarios (Fernando, Jonnier y Domicilio 3)."""
     nombres: List[str] = []
     vistos = set()
     for u in leer_usuarios_sheets():
+        usr_k = str(u.get("usuario") or "").strip().lower()
+        nom = (u.get("nombre_completo") or u.get("usuario") or "").strip()
+        if usr_k == "domi_carlos" or nom.lower() in ("carlos (domiciliario)", "carlos"):
+            continue
         if u.get("estacion") == "domiciliario" and u.get("activo") == "SI":
-            nom = (u.get("nombre_completo") or u.get("usuario") or "").strip()
             if nom and nom.lower() not in vistos:
                 nombres.append(nom)
                 vistos.add(nom.lower())

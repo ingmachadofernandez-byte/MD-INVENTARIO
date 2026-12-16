@@ -2084,33 +2084,15 @@ def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) 
             unsafe_allow_html=True,
         )
 
-    # Fila 2: 2 columnas limpias (Jornadas vs Estados)
+    # Fila 2: 2 columnas limpias y compactas (Jornadas vs Estados)
     c_izq, c_der = st.columns(2)
 
     with c_izq:
         st.markdown('<div class="nx-sec-title">Venta por Jornada (AM vs. PM)</div>', unsafe_allow_html=True)
-        df_j_plot = pd.DataFrame({
-            "Jornada": ["Jornada AM", "Jornada PM"],
-            "Venta": [venta_am, venta_pm],
-        })
-        if venta_total > 0:
-            ch_j = (
-                alt.Chart(df_j_plot)
-                .mark_bar(cornerRadiusEnd=4, color="#09293E", height=20)
-                .encode(
-                    y=alt.Y("Jornada:N", sort=None, title=None, axis=alt.Axis(labelAngle=0)),
-                    x=alt.X("Venta:Q", title=None, axis=alt.Axis(tickCount=3)),
-                    tooltip=["Jornada:N", alt.Tooltip("Venta:Q", format=",.0f")],
-                )
-                .properties(height=95)
-                .configure_view(strokeWidth=0)
-            )
-            st.altair_chart(ch_j, use_container_width=True)
-        else:
-            st.caption("Sin montos registrados por jornada en el período actual (AM: $0 · PM: $0).")
-
         if not df_det_j.empty:
             st.dataframe(df_det_j, use_container_width=True, hide_index=True, height=145)
+        else:
+            st.caption("Sin montos registrados por jornada en el período actual (AM: $0 · PM: $0).")
 
     with c_der:
         st.markdown('<div class="nx-sec-title">Pedidos por Estado Operativo</div>', unsafe_allow_html=True)
@@ -2127,47 +2109,7 @@ def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) 
                 "Pedidos": [0, 0, 0],
                 "Monto": [0.0, 0.0, 0.0],
             })
-        if float(pd.to_numeric(df_est["Pedidos"], errors="coerce").fillna(0).sum()) > 0:
-            ch_e = (
-                alt.Chart(df_est)
-                .mark_bar(cornerRadiusEnd=4, color="#1F6AFF", height=20)
-                .encode(
-                    y=alt.Y("Estado:N", sort="-x", title=None, axis=alt.Axis(labelAngle=0)),
-                    x=alt.X("Pedidos:Q", title=None, axis=alt.Axis(tickCount=3)),
-                    tooltip=["Estado:N", "Pedidos:Q", alt.Tooltip("Monto:Q", format=",.0f")],
-                )
-                .properties(height=95)
-                .configure_view(strokeWidth=0)
-            )
-            st.altair_chart(ch_e, use_container_width=True)
-        else:
-            st.caption("Sin pedidos activos en transición en este momento.")
         st.dataframe(df_est, use_container_width=True, hide_index=True, height=145)
-
-    # Fila 3: 3 bloques compactos de control
-    b1, b2, b3 = st.columns(3)
-    with b1:
-        st.markdown(
-            '<div class="nx-mini-box"><div class="nx-mini-lbl">Inventario Valorizado</div>'
-            '<div class="nx-mini-val">$0</div>'
-            '<div class="nx-mini-sub">Bodega y Estantería · Sin registros</div></div>',
-            unsafe_allow_html=True,
-        )
-    with b2:
-        st.markdown(
-            f'<div class="nx-mini-box"><div class="nx-mini-lbl">Devoluciones</div>'
-            f'<div class="nx-mini-val">{dev_aprob + dev_rech} und</div>'
-            f'<div class="nx-mini-sub">Aprobadas: {dev_aprob} · Rechazadas: {dev_rech}</div></div>',
-            unsafe_allow_html=True,
-        )
-    with b3:
-        pend_emp = max(total_pedidos - empaques_reg, 0)
-        st.markdown(
-            f'<div class="nx-mini-box"><div class="nx-mini-lbl">Evidencias de Empaque</div>'
-            f'<div class="nx-mini-val">{empaques_reg} / {total_pedidos}</div>'
-            f'<div class="nx-mini-sub">Pendientes por registrar: {pend_emp}</div></div>',
-            unsafe_allow_html=True,
-        )
 
     if conn is not None:
         try:
@@ -2176,7 +2118,7 @@ def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) 
             pass
 
     st.divider()
-    _render_analitica_domiciliarios_supervisor(jornada_sup_f, domi_filtro=domi_sup_f, mostrar_tarjetas=True)
+    _render_analitica_domiciliarios_supervisor(jornada_sup_f, domi_filtro=domi_sup_f, mostrar_tarjetas=False)
 
     st.divider()
     tab_adm, tab_bit, tab_rutas = st.tabs([
