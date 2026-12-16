@@ -51,6 +51,7 @@ from core.sheets_sync import (
     crear_usuario_sheets,
     actualizar_estado_usuario_sheets,
     actualizar_estado_modulo_sheets,
+    obtener_domiciliarios_activos_sheets,
 )
 
 
@@ -79,9 +80,10 @@ def render_estacion_1_facturacion(usuario: str, jornada: str, sonido_activo: boo
                     index=0,
                 )
             with col_domi:
+                domis_fact = obtener_domiciliarios_activos_sheets()
                 domiciliario_real = st.selectbox(
                     "Domiciliario Asignado *",
-                    list(DOMICILIARIOS_BASE),
+                    domis_fact,
                     index=0,
                     key="fac_domi_estandar",
                 )
@@ -986,6 +988,98 @@ def _generar_excel_cuadre_domi(df_detalle, df_resumen) -> bytes:
     except Exception:
         return df_detalle.to_csv(index=False).encode("utf-8-sig")
 
+def _extraer_punto_direccion(direccion: str, lat=None, lon=None) -> tuple:
+    """Extrae coordenadas reales o estimadas (grilla urbana) y zona para ordenar entregas por cercanía."""
+    import math
+    import re
+
+    try:
+        if lat is not None and lon is not None and str(lat).strip() and str(lon).strip():
+            return (True, float(lat), float(lon), "GPS")
+    except Exception:
+        pass
+
+    txt = str(direccion or "").strip()
+    m_gps = re.search(r"(-?\d{1,2}\.\d{3,})\s*,\s*(-?\d{1,3}\.\d{3,})", txt)
+    if m_gps:
+        try:
+            return (True, float(m_gps.group(1)), float(m_gps.group(2)), "GPS")
+        except Exception:
+            pass
+
+    up = txt.upper()
+    m_cll = re.search(r"\b(?:CALLE|CLL|CL)\s*(\d+)", up)
+    m_cra = re.search(r"\b(?:CARRERA|CRA|CR|KR|K)\s*(\d+)", up)
+    m_av = re.search(r"\b(?:AVENIDA|AV)\s*(\d+)", up)
+    m_num = re.search(r"#\s*(\d+)", up)
+
+    x_val = None
+    y_val = None
+    if m_cll:
+        y_val = float(m_cll.group(1))
+        if m_num:
+            x_val = float(m_num.group(1))
+    elif m_cra:
+        x_val = float(m_cra.group(1))
+        if m_num:
+            y_val = float(m_num.group(1))
+    elif m_av:
+        y_val = float(m_av.group(1))
+        if m_num:
+            x_val = float(m_num.group(1))
+
+    if x_val is not None or y_val is not None:
+        return (False, x_val if x_val is not None else 0.0, y_val if y_val is not None else 0.0, txt[:28] or "Urbana")
+
+    # Respaldo determinístico por texto/zona si no hay nomenclatura numérica
+    zona_clean = re.sub(r"[^A-Z0-9 ]", "", up).strip()
+    h = sum((i + 1) * ord(c) for i, c in enumerate(zona_clean[:20])) if zona_clean else 9999
+    return (False, float(h % 200), float((h // 200) % 200), txt[:28] or "General")
+
+
+def _ordenar_entregas_por_cercania(df_pendientes: pd.DataFrame) -> pd.DataFrame:
+    """Ordena las entregas pendientes secuencialmente (#1, #2, ...) por proximidad al punto siguiente."""
+    import math
+
+    if df_pendientes is None or df_pendientes.empty:
+        return df_pendientes
+
+    df = df_pendientes.copy().reset_index(drop=True)
+    puntos = []
+    for idx, row in df.iterrows():
+        lat_v = row.get("latitud") if "latitud" in df.columns else row.get("lat")
+        lon_v = row.get("longitud") if "longitud" in df.columns else row.get("lon")
+        puntos.append((idx, _extraer_punto_direccion(str(row.get("direccion") or ""), lat_v, lon_v)))
+
+    def _dist(p1, p2):
+        es_gps1, x1, y1, _ = p1
+        es_gps2, x2, y2, _ = p2
+        if es_gps1 and es_gps2:
+            r = 6371.0
+            dlat = math.radians(x2 - x1)
+            dlon = math.radians(y2 - y1)
+            a = math.sin(dlat / 2) ** 2 + math.cos(math.radians(x1)) * math.cos(math.radians(x2)) * math.sin(dlon / 2) ** 2
+            return 2 * r * math.asin(min(1.0, math.sqrt(a)))
+        return math.hypot(x2 - x1, y2 - y1)
+
+    # Punto de inicio: dirección más cercana al origen (centro/bodega) o primer registro válido
+    restantes = list(range(len(puntos)))
+    origen = (False, 0.0, 0.0, "Origen")
+    actual = min(restantes, key=lambda i: _dist(origen, puntos[i][1]))
+    orden_indices = [actual]
+    restantes.remove(actual)
+
+    while restantes:
+        siguiente = min(restantes, key=lambda i: _dist(puntos[actual][1], puntos[i][1]))
+        orden_indices.append(siguiente)
+        restantes.remove(siguiente)
+        actual = siguiente
+
+    df_ord = df.iloc[orden_indices].copy().reset_index(drop=True)
+    df_ord["orden_ruta"] = list(range(1, len(df_ord) + 1))
+    return df_ord
+
+
 def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> None:
     import re
     import urllib.parse
@@ -1031,19 +1125,31 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
     st.markdown("### 🛵 Ruta Domiciliarios")
     st.caption("Panel móvil para gestión de entregas en tiempo real y cuadre de ruta.")
 
-    domis_disponibles = list(DOMICILIARIOS_BASE)
-    idx_default = 0
-    sel_prev = st.session_state.get("sel_domi_ruta")
-    if sel_prev:
-        norm_prev = normalizar_nombre_domiciliario(sel_prev)
-        if norm_prev in domis_disponibles:
-            idx_default = domis_disponibles.index(norm_prev)
-    else:
-        norm_usr = normalizar_nombre_domiciliario(usuario)
-        if norm_usr in domis_disponibles:
-            idx_default = domis_disponibles.index(norm_usr)
+    domis_disponibles = obtener_domiciliarios_activos_sheets()
+    modulo_activo = str(st.session_state.get("modulo_activo") or "").strip().lower()
+    rol_activo = str(st.session_state.get("rol_activo") or "").strip().lower()
+    nombre_resp_sesion = str(st.session_state.get("nombre_responsable") or "").strip()
+    es_domi_restringido = (modulo_activo == "domiciliario" and rol_activo != "admin")
 
-    domi_activo = st.selectbox("Domiciliario Activo", domis_disponibles, index=idx_default, key="sel_domi_ruta")
+    if es_domi_restringido and nombre_resp_sesion:
+        domi_activo = nombre_resp_sesion
+        st.info(f"🛵 **Domiciliario Activo:** {domi_activo} (Sesión vinculada automáticamente)")
+    else:
+        idx_default = 0
+        sel_prev = st.session_state.get("sel_domi_ruta")
+        if sel_prev:
+            norm_prev = normalizar_nombre_domiciliario(sel_prev)
+            if norm_prev in domis_disponibles:
+                idx_default = domis_disponibles.index(norm_prev)
+        else:
+            norm_usr = normalizar_nombre_domiciliario(nombre_resp_sesion or usuario)
+            if norm_usr in domis_disponibles:
+                idx_default = domis_disponibles.index(norm_usr)
+
+        domi_activo = st.selectbox("Domiciliario Activo", domis_disponibles, index=idx_default, key="sel_domi_ruta")
+
+    usuario_bitacora = str(st.session_state.get("usuario_actual") or usuario or domi_activo).strip()
+    responsable_bitacora = str(st.session_state.get("nombre_responsable") or domi_activo).strip()
     domi_aliases = obtener_aliases_domiciliario(domi_activo)
     domi_placeholders = ",".join("?" for _ in domi_aliases)
 
@@ -1181,8 +1287,9 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
                             factura=_fac_clean,
                             estacion="domiciliario",
                             accion="CARGA_BOLSA_RUTA",
-                            detalle=f"Cliente: {_cli_clean} | Domi: {_domi_sel}",
-                            usuario=_domi_sel,
+                            detalle=f"Cliente: {_cli_clean} | Domi: {domi_activo}",
+                            usuario=usuario_bitacora,
+                            nombre_responsable=responsable_bitacora,
                         )
                     except Exception:
                         pass
@@ -1343,8 +1450,16 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
     if en_ruta_df.empty:
         st.info("No tienes entregas pendientes en tu ruta actual.")
     else:
-        st.markdown(f"#### Entregas Pendientes ({len(en_ruta_df)})")
-        for _, ped in en_ruta_df.iterrows():
+        en_ruta_ord = _ordenar_entregas_por_cercania(en_ruta_df)
+        primera_ent = en_ruta_ord.iloc[0]
+        st.success(
+            f"🎯 **PRÓXIMA ENTREGA (#1):** Factura **{primera_ent['numero_factura']}** · "
+            f"**{primera_ent['cliente']}** · 📍 {primera_ent['direccion'] or 'Sin dirección'} · "
+            f"💵 **${float(primera_ent['valor_total'] or 0):,.0f}**"
+        )
+        st.markdown(f"#### Entregas Pendientes en Orden Sugerido ({len(en_ruta_ord)})")
+        for _, ped in en_ruta_ord.iterrows():
+            orden_num = int(ped.get("orden_ruta") or 1)
             num_fac = str(ped["numero_factura"] or "").strip()
             cliente_txt = str(ped["cliente"] or "Cliente sin dato").strip()
             dir_txt = str(ped["direccion"] or "Sin dirección").strip()
@@ -1364,7 +1479,8 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
             with st.container(border=True):
                 col_info, col_acc = st.columns([3, 2], vertical_alignment="center")
                 with col_info:
-                    st.markdown(f"**### {num_fac}** · **{cliente_txt}**")
+                    badge_prox = " ⭐ PRÓXIMA" if orden_num == 1 else ""
+                    st.markdown(f"**### #{orden_num}{badge_prox} · {num_fac}** · **{cliente_txt}**")
                     st.markdown(f"📍 **Dirección:** {dir_txt}")
                     if tel_limpio:
                         st.markdown(f"📞 **Teléfono:** [{ped['telefono']}](tel:{tel_limpio}) | [WhatsApp](https://wa.me/{tel_limpio})")
@@ -1447,8 +1563,9 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
                                     factura=num_fac,
                                     estacion="domiciliario",
                                     accion="ENTREGA_PEDIDO",
-                                    detalle=f"Entregado por {domi_activo} | Cliente: {cliente_txt}",
-                                    usuario=domi_activo,
+                                    detalle=f"Entregado por {responsable_bitacora} | Cliente: {cliente_txt}",
+                                    usuario=usuario_bitacora,
+                                    nombre_responsable=responsable_bitacora,
                                 )
                             except Exception as exc_sh:
                                 sync_ok = False
@@ -1526,7 +1643,8 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
                                     estacion="domiciliario",
                                     accion="DEVOLUCION_NOVEDAD_RUTA",
                                     detalle=detalle_txt,
-                                    usuario=domi_activo,
+                                    usuario=usuario_bitacora,
+                                    nombre_responsable=responsable_bitacora,
                                 ),
                             ):
                                 try:
@@ -1718,7 +1836,8 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
                     estacion="domiciliario",
                     accion="NOVEDAD_RUTA",
                     detalle=f"{tipo_nov}: {obs_limpia}",
-                    usuario=domi_activo,
+                    usuario=usuario_bitacora,
+                    nombre_responsable=responsable_bitacora,
                 ),
             ):
                 try:
@@ -2045,7 +2164,11 @@ def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) 
             pass
 
     st.divider()
-    tab_adm, tab_bit = st.tabs(["👥 Usuarios y Módulos", "🧾 Trazabilidad por Responsable"])
+    tab_adm, tab_bit, tab_rutas = st.tabs([
+        "👥 Usuarios y Módulos",
+        "🧾 Trazabilidad por Responsable",
+        "🛵 Rutas y Domiciliarios",
+    ])
 
     with tab_adm:
         st.markdown("#### Gestión de Usuarios y Módulos (Google Sheets)")
@@ -2155,6 +2278,93 @@ def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) 
 
             st.markdown("**Detalle de movimientos (`Bitacora_Movimientos`)**")
             st.dataframe(df_bit_f.iloc[::-1], use_container_width=True, hide_index=True, height=260)
+        else:
+            st.info("Aún no hay movimientos registrados en `Bitacora_Movimientos`.")
+
+    with tab_rutas:
+        st.markdown("#### Orden de Ruta y Movimientos por Domiciliario")
+        domis_sup = ["Todos"] + obtener_domiciliarios_activos_sheets()
+        col_fd, col_fr = st.columns(2)
+        with col_fd:
+            domi_sup_sel = st.selectbox(
+                "Filtrar por Domiciliario",
+                domis_sup,
+                index=0,
+                key="sup_ruta_domi_sel",
+            )
+
+        bitacora_rutas = leer_bitacora_movimientos_sheets()
+        resp_opts = ["Todos"]
+        if bitacora_rutas:
+            resp_opts += sorted(
+                {str(r.get("nombre_responsable") or "").strip() for r in bitacora_rutas if str(r.get("nombre_responsable") or "").strip()}
+            )
+        with col_fr:
+            resp_sup_sel = st.selectbox(
+                "Filtrar por nombre_responsable",
+                resp_opts,
+                index=0,
+                key="sup_ruta_resp_sel",
+            )
+
+        # 1. Orden de ruta sugerido (#1, #2, ...) para entregas pendientes EN_RUTA
+        st.markdown("**Orden sugerido de entregas pendientes (`EN_RUTA`)**")
+        if not df_ped_sup.empty:
+            df_en_ruta_sup = df_ped_sup[df_ped_sup["estado"].astype(str).str.upper().str.strip() == "EN_RUTA"].copy()
+            if not df_en_ruta_sup.empty:
+                if domi_sup_sel != "Todos":
+                    aliases_sel = {a.upper() for a in obtener_aliases_domiciliario(domi_sup_sel)}
+                    aliases_sel.add(domi_sup_sel.strip().upper())
+                    df_en_ruta_sup = df_en_ruta_sup[
+                        df_en_ruta_sup["domiciliario"].astype(str).str.strip().str.upper().isin(aliases_sel)
+                    ]
+
+                if df_en_ruta_sup.empty:
+                    st.info(f"No hay entregas pendientes EN_RUTA para {domi_sup_sel}.")
+                else:
+                    grupos_domi = df_en_ruta_sup.groupby("domiciliario", dropna=False)
+                    for domi_nom, df_grp in grupos_domi:
+                        df_ord_sup = _ordenar_entregas_por_cercania(df_grp)
+                        st.caption(f"🛵 **{domi_nom or 'Sin asignar'}** ({len(df_ord_sup)} pendientes)")
+                        cols_vis = [c for c in ["orden_ruta", "numero_factura", "cliente", "direccion", "valor_total", "metodo_pago", "jornada"] if c in df_ord_sup.columns]
+                        st.dataframe(
+                            df_ord_sup[cols_vis].rename(columns={"orden_ruta": "#", "numero_factura": "Factura", "cliente": "Cliente", "direccion": "Dirección", "valor_total": "Valor", "metodo_pago": "Medio Pago", "jornada": "Jornada"}),
+                            use_container_width=True,
+                            hide_index=True,
+                            height=min(240, 42 + 35 * len(df_ord_sup)),
+                        )
+            else:
+                st.info("No hay pedidos EN_RUTA en este momento.")
+        else:
+            st.info("Sin datos de pedidos disponibles.")
+
+        # 2. Movimientos / Entregas filtrados por domiciliario y nombre_responsable
+        st.markdown("**Entregas y movimientos de ruta (`Bitacora_Movimientos`)**")
+        if bitacora_rutas:
+            df_br = pd.DataFrame(bitacora_rutas)
+            if "estacion" in df_br.columns:
+                df_br_dom = df_br[df_br["estacion"].astype(str).str.lower().isin(["domiciliario", "ruta"])].copy()
+                if df_br_dom.empty:
+                    df_br_dom = df_br.copy()
+            else:
+                df_br_dom = df_br.copy()
+
+            if domi_sup_sel != "Todos":
+                aliases_sel = {a.upper() for a in obtener_aliases_domiciliario(domi_sup_sel)}
+                aliases_sel.add(domi_sup_sel.strip().upper())
+                mask_d = (
+                    df_br_dom.get("nombre_responsable", pd.Series("", index=df_br_dom.index)).astype(str).str.strip().str.upper().isin(aliases_sel)
+                    | df_br_dom.get("detalle", pd.Series("", index=df_br_dom.index)).astype(str).str.upper().str.contains(domi_sup_sel.strip().upper(), na=False)
+                )
+                df_br_dom = df_br_dom[mask_d]
+
+            if resp_sup_sel != "Todos" and "nombre_responsable" in df_br_dom.columns:
+                df_br_dom = df_br_dom[df_br_dom["nombre_responsable"].astype(str).str.strip() == resp_sup_sel]
+
+            if df_br_dom.empty:
+                st.info("No hay movimientos para el filtro seleccionado.")
+            else:
+                st.dataframe(df_br_dom.iloc[::-1], use_container_width=True, hide_index=True, height=240)
         else:
             st.info("Aún no hay movimientos registrados en `Bitacora_Movimientos`.")
 def normalizar_clave_estacion(clave: str) -> str:

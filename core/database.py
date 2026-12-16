@@ -455,22 +455,27 @@ def cargar_inventario_real(conn: sqlite3.Connection) -> None:
 # ==============================================================================
 # FUNCIONES MODULARES PARA RUTA DOMICILIARIOS
 # ==============================================================================
-DOMICILIARIOS_BASE = ("Domiciliario 1", "Domiciliario 2", "Domiciliario 3", "Domiciliario 4")
+DOMICILIARIOS_BASE = ("Fernando", "Jonnier", "Domicilio 3")
 DOMICILIARIOS_FICTICIOS = ("Carlos Moto 1", "Juan Moto 2", "Andrea Furgón 1", "Pedro Moto 3")
 
 _LEGACY_DOMI_ALIAS = {
-    "DOMICILIARIO 1": "Domiciliario 1",
-    "DOMICILIARIO1": "Domiciliario 1",
-    "DOMI 1": "Domiciliario 1",
-    "FERNANDO": "Domiciliario 1",
-    "DOMICILIARIO 2": "Domiciliario 2",
-    "DOMICILIARIO2": "Domiciliario 2",
-    "DOMI 2": "Domiciliario 2",
-    "JANNIER": "Domiciliario 2",
-    "DOMICILIARIO 3": "Domiciliario 3",
-    "DOMICILIARIO3": "Domiciliario 3",
-    "DOMI 3": "Domiciliario 3",
-    "DAVID": "Domiciliario 3",
+    "DOMICILIARIO 1": "Fernando",
+    "DOMICILIARIO1": "Fernando",
+    "DOMI 1": "Fernando",
+    "DOMI_FERNANDO": "Fernando",
+    "FERNANDO": "Fernando",
+    "DOMICILIARIO 2": "Jonnier",
+    "DOMICILIARIO2": "Jonnier",
+    "DOMI 2": "Jonnier",
+    "DOMI_JONNIER": "Jonnier",
+    "JANNIER": "Jonnier",
+    "JONNIER": "Jonnier",
+    "DOMICILIARIO 3": "Domicilio 3",
+    "DOMICILIARIO3": "Domicilio 3",
+    "DOMI 3": "Domicilio 3",
+    "DOMI_3": "Domicilio 3",
+    "DOMICILIO 3": "Domicilio 3",
+    "DAVID": "Domicilio 3",
     "DOMICILIARIO 4": "Domiciliario 4",
     "DOMICILIARIO4": "Domiciliario 4",
     "DOMI 4": "Domiciliario 4",
@@ -478,9 +483,9 @@ _LEGACY_DOMI_ALIAS = {
 }
 
 _ALIASES_POR_PERFIL = {
-    "Domiciliario 1": ("DOMICILIARIO 1", "DOMICILIARIO1", "DOMI 1", "FERNANDO"),
-    "Domiciliario 2": ("DOMICILIARIO 2", "DOMICILIARIO2", "DOMI 2", "JANNIER"),
-    "Domiciliario 3": ("DOMICILIARIO 3", "DOMICILIARIO3", "DOMI 3", "DAVID"),
+    "Fernando": ("FERNANDO", "DOMI_FERNANDO", "DOMICILIARIO 1", "DOMICILIARIO1", "DOMI 1"),
+    "Jonnier": ("JONNIER", "JANNIER", "DOMI_JONNIER", "DOMICILIARIO 2", "DOMICILIARIO2", "DOMI 2"),
+    "Domicilio 3": ("DOMICILIO 3", "DOMI_3", "DOMICILIARIO 3", "DOMICILIARIO3", "DOMI 3", "DAVID"),
     "Domiciliario 4": ("DOMICILIARIO 4", "DOMICILIARIO4", "DOMI 4", "LUCAS"),
 }
 

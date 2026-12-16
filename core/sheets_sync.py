@@ -54,7 +54,9 @@ USUARIOS_INICIALES = [
     ["facturacion1", "Md2026*", "Facturación 1", "facturacion", "SI", "Distribuciones M&D"],
     ["alistamiento1", "Md2026*", "Alistamiento 1", "preparacion", "SI", "Distribuciones M&D"],
     ["empaque1", "Md2026*", "Empaque 1", "empaque", "SI", "Distribuciones M&D"],
-    ["domi_carlos", "1234", "Carlos (Domiciliario)", "domiciliario", "SI", "Distribuciones M&D"],
+    ["domi_fernando", "1234", "Fernando", "domiciliario", "SI", "Distribuciones M&D"],
+    ["domi_jonnier", "1234", "Jonnier", "domiciliario", "SI", "Distribuciones M&D"],
+    ["domi_3", "1234", "Domicilio 3", "domiciliario", "SI", "Distribuciones M&D"],
     ["cierre1", "Md2026*", "Cierre 1", "cierre", "SI", "Distribuciones M&D"],
 ]
 
@@ -1083,3 +1085,25 @@ def registrar_bitacora_movimiento(
         return True, "Movimiento registrado en Bitacora_Movimientos."
     except Exception as e:
         return False, f"Error registrando en Bitacora_Movimientos: {str(e)}"
+
+
+DOMICILIARIOS_REALES_BASE: List[str] = ["Fernando", "Jonnier", "Domicilio 3"]
+
+
+def obtener_domiciliarios_activos_sheets() -> List[str]:
+    """Retorna la lista de domiciliarios activos desde Usuarios (incluyendo Fernando, Jonnier y Domicilio 3)."""
+    nombres: List[str] = []
+    vistos = set()
+    for u in leer_usuarios_sheets():
+        if u.get("estacion") == "domiciliario" and u.get("activo") == "SI":
+            nom = (u.get("nombre_completo") or u.get("usuario") or "").strip()
+            if nom and nom.lower() not in vistos:
+                nombres.append(nom)
+                vistos.add(nom.lower())
+
+    for base_nom in DOMICILIARIOS_REALES_BASE:
+        if base_nom.lower() not in vistos:
+            nombres.append(base_nom)
+            vistos.add(base_nom.lower())
+
+    return nombres
