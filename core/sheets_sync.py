@@ -122,6 +122,14 @@ def _obtener_o_crear_hoja(spreadsheet, titulo: str, encabezados: List[str]):
     return ws
 
 
+def _limpiar_cache_sheets() -> None:
+    """Invalida la caché de Streamlit tras escrituras en Google Sheets."""
+    try:
+        st.cache_data.clear()
+    except Exception:
+        pass
+
+
 def _limpiar_filas_df(df: pd.DataFrame) -> List[List[Any]]:
     if df.empty:
         return []
@@ -267,6 +275,7 @@ def sincronizar_factura_a_sheets(
         if not updated:
             ws.append_row(fila, value_input_option="USER_ENTERED")
 
+        _limpiar_cache_sheets()
         return True, f"Factura {numero_factura} sincronizada con Google Sheets ({estado})."
     except Exception as e:
         return False, f"Error al sincronizar factura: {str(e)}"
@@ -298,6 +307,7 @@ def sincronizar_devolucion_a_sheets(
             [ahora, numero_factura, sku, lote, cantidad, motivo, domiciliario, estado, usuario_revision],
             value_input_option="USER_ENTERED",
         )
+        _limpiar_cache_sheets()
         return True, f"Devolución de {numero_factura} sincronizada con Google Sheets."
     except Exception as e:
         return False, f"Error al sincronizar devolución: {str(e)}"
@@ -345,6 +355,7 @@ def sincronizar_novedad_a_sheets(
             ],
             value_input_option="USER_ENTERED",
         )
+        _limpiar_cache_sheets()
         return True, f"Novedad de {numero_factura} sincronizada con Google Sheets."
     except Exception as e:
         return False, f"Error al sincronizar novedad: {str(e)}"
@@ -1106,7 +1117,7 @@ def registrar_bitacora_movimiento(
             [ahora, str(factura or "").strip(), str(estacion or "").strip(), str(accion or "").strip(), usr, resp, str(detalle or "").strip()],
             value_input_option="USER_ENTERED",
         )
-        leer_bitacora_movimientos_sheets.clear()
+        _limpiar_cache_sheets()
         return True, "Movimiento registrado en Bitacora_Movimientos."
     except Exception as e:
         return False, f"Error registrando en Bitacora_Movimientos: {str(e)}"

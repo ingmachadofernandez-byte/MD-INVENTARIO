@@ -261,7 +261,7 @@ class ScanEngine:
             '- "legible": true si la imagen permite leer datos de la factura, false si está borrosa o ilegible.'
         )
 
-        modelos_vision = ("gemini-3.8-flash", "gemini-3.5-flash-lite")
+        modelos_vision = ("gemini-3.5-flash-lite",)
         ultimo_error = ""
 
         # 1. Intentar con SDK oficial google-genai

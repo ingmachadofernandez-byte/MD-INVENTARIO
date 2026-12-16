@@ -1156,8 +1156,15 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
     # --- BLOQUE ADITIVO MÓVIL: Cargar Bolsa con Cámara/Foto + OCR (no altera vista existente) ---
     with st.expander("Cargar Bolsa a Ruta (Cámara / Foto + OCR)", expanded=False):
         st.caption(f"Toma foto de la factura física en la bolsa desde el celular y confirma los datos para pasarla a EN_RUTA ({domi_activo}).")
-        foto_cam = st.camera_input("Tomar foto de la factura en la bolsa", key="domi_cam_bolsa")
-        foto_sub = st.file_uploader("O subir imagen de factura", type=["jpg", "jpeg", "png", "webp"], key="domi_up_bolsa")
+        try:
+            foto_cam = st.camera_input("Tomar foto de la factura en la bolsa", key="domi_cam_bolsa")
+        except Exception:
+            foto_cam = None
+        foto_sub = st.file_uploader(
+            "O subir / tomar foto desde galería o cámara nativa",
+            type=["jpg", "jpeg", "png", "webp", "heic", "heif"],
+            key="domi_up_bolsa",
+        )
         img_fuente = foto_cam if foto_cam is not None else foto_sub
 
         for _k_init, _v_init in (
@@ -1185,7 +1192,10 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
             _Path(_ruta_img).write_bytes(img_bytes)
 
             if st.session_state.get("domi_ocr_last_hash") != img_hash:
-                ocr_info = _extraer_texto_factura_ocr(img_bytes)
+                try:
+                    ocr_info = _extraer_texto_factura_ocr(img_bytes)
+                except Exception as exc_ia:
+                    ocr_info = {"vision_ia": False, "vision_error": str(exc_ia)[:180]}
                 st.session_state["domi_ocr_last_hash"] = img_hash
                 st.session_state["domi_ocr_last_info"] = ocr_info
                 st.session_state["domi_ocr_fac"] = ocr_info.get("numero_factura", "")
@@ -1287,7 +1297,7 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
                             factura=_fac_clean,
                             estacion="domiciliario",
                             accion="CARGA_BOLSA_RUTA",
-                            detalle=f"Cliente: {_cli_clean} | Domi: {domi_activo}",
+                            detalle=f"Jornada {_jor} | Cliente: {_cli_clean} | Domi: {domi_activo} | Pago: {mp_ocr}",
                             usuario=usuario_bitacora,
                             nombre_responsable=responsable_bitacora,
                         )
@@ -1563,7 +1573,7 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
                                     factura=num_fac,
                                     estacion="domiciliario",
                                     accion="ENTREGA_PEDIDO",
-                                    detalle=f"Entregado por {responsable_bitacora} | Cliente: {cliente_txt}",
+                                    detalle=f"Jornada {jornada} | Entregado por {responsable_bitacora} | Cliente: {cliente_txt} | Pago: {mpago_ped} (${val_ped:,.0f})",
                                     usuario=usuario_bitacora,
                                     nombre_responsable=responsable_bitacora,
                                 )
@@ -1642,7 +1652,7 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
                                     factura=num_fac,
                                     estacion="domiciliario",
                                     accion="DEVOLUCION_NOVEDAD_RUTA",
-                                    detalle=detalle_txt,
+                                    detalle=f"Jornada {jornada} | {detalle_txt}",
                                     usuario=usuario_bitacora,
                                     nombre_responsable=responsable_bitacora,
                                 ),
@@ -1835,7 +1845,7 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
                     factura=fac_nov,
                     estacion="domiciliario",
                     accion="NOVEDAD_RUTA",
-                    detalle=f"{tipo_nov}: {obs_limpia}",
+                    detalle=f"Jornada {jornada} | {tipo_nov}: {obs_limpia}",
                     usuario=usuario_bitacora,
                     nombre_responsable=responsable_bitacora,
                 ),
@@ -1992,12 +2002,19 @@ def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) 
     st.markdown("### Resumen Gerencial de Supervisión")
     st.caption("Control ejecutivo de operación: ventas por jornada, desempeño por domiciliario, usuarios y trazabilidad.")
 
-    col_f_jor, col_f_dom = st.columns([1, 1.5])
+    col_f_jor, col_f_dom, col_f_ref = st.columns([1, 1.4, 1], vertical_alignment="bottom")
     with col_f_jor:
         jornada_sup_f = st.selectbox("Jornada", ["Todas", "AM", "PM"], index=0, key="sup_main_jornada_f")
     with col_f_dom:
         domis_sup_opts = ["Todos"] + obtener_domiciliarios_activos_sheets()
         domi_sup_f = st.selectbox("Domiciliario", domis_sup_opts, index=0, key="sup_main_domi_f")
+    with col_f_ref:
+        if st.button("🔄 Actualizar datos en vivo", key="sup_btn_refresh_live", type="primary", use_container_width=True):
+            try:
+                st.cache_data.clear()
+            except Exception:
+                pass
+            st.rerun()
 
     db_path = Path("data/nextura_control.db")
     conn = None
