@@ -12,6 +12,7 @@ from core.database import get_connection, EVIDENCIAS_DIR
 from core.sheets_sync import (
     sincronizar_movimiento_a_sheets,
     sincronizar_factura_a_sheets,
+    registrar_bitacora_movimiento,
 )
 from core.scan_engine import ScanEngine
 
@@ -204,6 +205,13 @@ def crear_factura_con_reserva(
             telefono=tel_clean,
             jornada=jornada,
         )
+        registrar_bitacora_movimiento(
+            factura=num_fac,
+            estacion="facturacion",
+            accion="REGISTRO_FACTURA",
+            detalle=f"Cliente: {cliente_clean} | Domi: {domi_clean} | {total_unidades} und | ${valor_total:,.0f}",
+            usuario=usuario,
+        )
         ScanEngine.log_event(usuario, "FACTURACION", num_fac, "FACTURA", "OK", f"Factura creada +{total_unidades} UND reservadas")
         return True, f"✅ Factura {num_fac} creada exitosamente con reserva FEFO y asignada a {domi_clean} ({despacho_val})."
 
@@ -255,6 +263,30 @@ def confirmar_picking_linea(item_id: int, lote_recogido: str, cantidad_recogida:
             msg = f"✅ Ítem {item['sku']} confirmado ({cantidad_recogida}/{item['cantidad_solicitada']}). Faltan {pendientes} líneas."
 
         conn.commit()
+        if pendientes == 0:
+            try:
+                ped_row = conn.execute("SELECT * FROM pedidos WHERE numero_factura = ?", (num_fac,)).fetchone()
+                if ped_row:
+                    sincronizar_factura_a_sheets(
+                        numero_factura=num_fac,
+                        cliente=ped_row["cliente"] or "",
+                        despacho=ped_row["oleada"] or "Despacho 1",
+                        domiciliario=ped_row["domiciliario"] or "",
+                        total_unidades=ped_row["total_unidades"] or 0,
+                        valor_total=ped_row["valor_total"] or 0.0,
+                        metodo_pago=ped_row["metodo_pago"] or "EFECTIVO",
+                        estado="PICKED",
+                        usuario=usuario,
+                    )
+            except Exception:
+                pass
+        registrar_bitacora_movimiento(
+            factura=num_fac,
+            estacion="preparacion",
+            accion="PREPARACION_COMPLETA" if pendientes == 0 else "PICKING_LINEA",
+            detalle=f"SKU {item['sku']} Lote {lote_recogido.strip().upper()} x{cantidad_recogida}",
+            usuario=usuario,
+        )
         return True, msg
     except Exception as e:
         conn.rollback()
@@ -370,6 +402,13 @@ def confirmar_verificacion_y_despacho(
             valor_total=pedido["valor_total"],
             metodo_pago=pedido["metodo_pago"] or "EFECTIVO",
             estado="EN_RUTA",
+            usuario=operario_real,
+        )
+        registrar_bitacora_movimiento(
+            factura=num_fac,
+            estacion="empaque",
+            accion="EMPAQUE_FOTO_DESPACHO",
+            detalle=f"Verificado, fotografiado y despachado ({pedido['domiciliario'] or 'RUTA'})",
             usuario=operario_real,
         )
 

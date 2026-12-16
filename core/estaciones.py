@@ -44,6 +44,13 @@ from core.sheets_sync import (
     sincronizar_devolucion_a_sheets,
     sincronizar_liquidacion_a_sheets,
     sincronizar_novedad_a_sheets,
+    registrar_bitacora_movimiento,
+    leer_usuarios_sheets,
+    leer_config_modulos_sheets,
+    leer_bitacora_movimientos_sheets,
+    crear_usuario_sheets,
+    actualizar_estado_usuario_sheets,
+    actualizar_estado_modulo_sheets,
 )
 
 
@@ -430,6 +437,13 @@ def _guardar_registro_empaque_local(
 
     try:
         sincronizar_todo_a_sheets()
+        registrar_bitacora_movimiento(
+            factura=numero_factura,
+            estacion="empaque",
+            accion="EMPAQUE_FOTO",
+            detalle=f"Evidencia fotográfica guardada ({total_unidades} und)",
+            usuario=usuario_sesion,
+        )
     except Exception:
         pass
 
@@ -1163,6 +1177,13 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
                             telefono=_tel_clean,
                             jornada=_jor,
                         )
+                        registrar_bitacora_movimiento(
+                            factura=_fac_clean,
+                            estacion="domiciliario",
+                            accion="CARGA_BOLSA_RUTA",
+                            detalle=f"Cliente: {_cli_clean} | Domi: {_domi_sel}",
+                            usuario=_domi_sel,
+                        )
                     except Exception:
                         pass
 
@@ -1422,6 +1443,13 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
                                     jornada=(ped_upd or {}).get("jornada", jornada),
                                     fecha_entrega=(ped_upd or {}).get("fecha_entrega", ahora_ent),
                                 )
+                                registrar_bitacora_movimiento(
+                                    factura=num_fac,
+                                    estacion="domiciliario",
+                                    accion="ENTREGA_PEDIDO",
+                                    detalle=f"Entregado por {domi_activo} | Cliente: {cliente_txt}",
+                                    usuario=domi_activo,
+                                )
                             except Exception as exc_sh:
                                 sync_ok = False
                                 sync_msg = str(exc_sh)
@@ -1493,6 +1521,13 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
                                     fecha_dia=ahora_dia,
                                 ),
                                 lambda: sincronizar_todo_a_sheets(),
+                                lambda: registrar_bitacora_movimiento(
+                                    factura=num_fac,
+                                    estacion="domiciliario",
+                                    accion="DEVOLUCION_NOVEDAD_RUTA",
+                                    detalle=detalle_txt,
+                                    usuario=domi_activo,
+                                ),
                             ):
                                 try:
                                     fn_call()
@@ -1677,6 +1712,13 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
                     minutos_transcurridos=mins_nov,
                     fecha_hora=ahora_full,
                     fecha_dia=ahora_dia,
+                ),
+                lambda: registrar_bitacora_movimiento(
+                    factura=fac_nov,
+                    estacion="domiciliario",
+                    accion="NOVEDAD_RUTA",
+                    detalle=f"{tipo_nov}: {obs_limpia}",
+                    usuario=domi_activo,
                 ),
             ):
                 try:
@@ -2001,6 +2043,120 @@ def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) 
             conn.close()
         except Exception:
             pass
+
+    st.divider()
+    tab_adm, tab_bit = st.tabs(["👥 Usuarios y Módulos", "🧾 Trazabilidad por Responsable"])
+
+    with tab_adm:
+        st.markdown("#### Gestión de Usuarios y Módulos (Google Sheets)")
+        col_u_new, col_u_list = st.columns([1.1, 1.4])
+
+        with col_u_new:
+            st.markdown("**Crear nuevo usuario**")
+            with st.form("form_crear_usuario_sup", clear_on_submit=True):
+                n_usr = st.text_input("Usuario *", placeholder="Ej: empaque2")
+                n_pwd = st.text_input("Contraseña *", type="password", placeholder="••••••••")
+                n_nom = st.text_input("Nombre completo *", placeholder="Ej: Laura Pérez")
+                n_est = st.selectbox(
+                    "Estación asignada *",
+                    ["facturacion", "preparacion", "empaque", "domiciliario", "cierre", "supervisor"],
+                )
+                n_emp = st.text_input("Empresa", value="Distribuciones M&D")
+                n_act = st.selectbox("Activo", ["SI", "NO"], index=0)
+                if st.form_submit_button("➕ Guardar Usuario en Sheets", type="primary", use_container_width=True):
+                    ok_cu, msg_cu = crear_usuario_sheets(
+                        usuario=n_usr,
+                        password=n_pwd,
+                        nombre_completo=n_nom,
+                        estacion=n_est,
+                        activo=n_act,
+                        empresa=n_emp,
+                    )
+                    if ok_cu:
+                        st.success(msg_cu)
+                        st.rerun()
+                    else:
+                        st.error(msg_cu)
+
+        with col_u_list:
+            st.markdown("**Activar / Desactivar usuarios**")
+            lista_usrs = leer_usuarios_sheets()
+            if lista_usrs:
+                df_usrs = pd.DataFrame(lista_usrs)[["usuario", "nombre_completo", "estacion", "activo", "empresa"]]
+                st.dataframe(df_usrs, use_container_width=True, hide_index=True, height=195)
+                c_sel_u, c_btn_on, c_btn_off = st.columns([2, 1, 1])
+                with c_sel_u:
+                    usr_sel = st.selectbox(
+                        "Usuario a modificar",
+                        [u["usuario"] for u in lista_usrs],
+                        key="sup_usr_toggle_sel",
+                    )
+                with c_btn_on:
+                    if st.button("✅ Activar", key="sup_btn_usr_on", use_container_width=True):
+                        ok_u, msg_u = actualizar_estado_usuario_sheets(usr_sel, "SI")
+                        st.success(msg_u) if ok_u else st.error(msg_u)
+                        if ok_u:
+                            st.rerun()
+                with c_btn_off:
+                    if st.button("⛔ Desactivar", key="sup_btn_usr_off", use_container_width=True):
+                        ok_u, msg_u = actualizar_estado_usuario_sheets(usr_sel, "NO")
+                        st.success(msg_u) if ok_u else st.error(msg_u)
+                        if ok_u:
+                            st.rerun()
+            else:
+                st.info("No hay usuarios cargados en Google Sheets o sin conexión.")
+
+        st.markdown("---")
+        st.markdown("**Habilitar / Deshabilitar módulos (`Config_Modulos`)**")
+        lista_mods = leer_config_modulos_sheets()
+        if lista_mods:
+            cols_mod = st.columns(3)
+            for idx_m, mod in enumerate(lista_mods):
+                with cols_mod[idx_m % 3]:
+                    esta_hab = mod["habilitado"] == "SI"
+                    estado_lbl = "🟢 SI" if esta_hab else "🔴 NO"
+                    st.caption(f"**{mod['nombre_visible']}** (`{mod['modulo_key']}`): {estado_lbl}")
+                    nuevo_val = "NO" if esta_hab else "SI"
+                    btn_txt = "Deshabilitar" if esta_hab else "Habilitar"
+                    if st.button(btn_txt, key=f"sup_mod_tog_{mod['modulo_key']}", use_container_width=True):
+                        ok_m, msg_m = actualizar_estado_modulo_sheets(mod["modulo_key"], nuevo_val)
+                        st.success(msg_m) if ok_m else st.error(msg_m)
+                        if ok_m:
+                            st.rerun()
+        else:
+            st.info("No se encontró configuración de módulos en Google Sheets.")
+
+    with tab_bit:
+        st.markdown("#### Productividad y Bitácora de Movimientos por Responsable")
+        bitacora_raw = leer_bitacora_movimientos_sheets()
+        if bitacora_raw:
+            df_bit = pd.DataFrame(bitacora_raw)
+            if "nombre_responsable" not in df_bit.columns:
+                df_bit["nombre_responsable"] = df_bit.get("usuario", "Sin dato")
+            responsables = ["Todos"] + sorted(
+                {str(x).strip() for x in df_bit["nombre_responsable"].tolist() if str(x).strip()}
+            )
+            resp_sel = st.selectbox(
+                "Filtrar por nombre_responsable",
+                responsables,
+                index=0,
+                key="sup_filtro_responsable",
+            )
+            df_bit_f = df_bit if resp_sel == "Todos" else df_bit[df_bit["nombre_responsable"].astype(str).str.strip() == resp_sel]
+
+            # Resumen de productividad por responsable
+            df_prod = (
+                df_bit_f.groupby(["nombre_responsable", "estacion"], as_index=False)
+                .agg(Movimientos=("accion", "count"))
+                .sort_values("Movimientos", ascending=False)
+            )
+            st.markdown("**Resumen de productividad por responsable**")
+            st.dataframe(df_prod, use_container_width=True, hide_index=True, height=180)
+
+            st.markdown("**Detalle de movimientos (`Bitacora_Movimientos`)**")
+            st.dataframe(df_bit_f.iloc[::-1], use_container_width=True, hide_index=True, height=260)
+        else:
+            st.info("Aún no hay movimientos registrados en `Bitacora_Movimientos`.")
 def normalizar_clave_estacion(clave: str) -> str:
     val = (clave or "").strip().upper()
     alias = {

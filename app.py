@@ -6,12 +6,19 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from core.database import init_db
-from core.sheets_sync import restaurar_desde_sheets_si_vacio
+from core.sheets_sync import (
+    inicializar_estructura_sheets,
+    leer_usuarios_sheets,
+    modulo_esta_habilitado,
+    restaurar_desde_sheets_si_vacio,
+)
 from core.auth import (
     CREDENCIALES_ESTACIONES,
-    verificar_credenciales,
+    verificar_credenciales_modular,
     cerrar_sesion,
     normalizar_clave_estacion,
+    modulo_a_estacion_key,
+    estacion_a_modulo_key,
 )
 from core.estaciones import (
     render_estacion_1_facturacion,
@@ -128,53 +135,90 @@ def _render_logo(width: int = 180):
             return
 
 
+def _obtener_modulo_url() -> str:
+    """Lee ?modulo=<clave> desde st.query_params de forma segura."""
+    try:
+        val = st.query_params.get("modulo", "")
+        if isinstance(val, list):
+            val = val[0] if val else ""
+        return str(val or "").strip().lower()
+    except Exception:
+        return ""
+
+
 def _render_pantalla_login():
-    """Pantalla de inicio / Login con nombres de estaciones en español sin números."""
+    """Pantalla de inicio / Login con soporte modular por URL y Google Sheets."""
+    modulo_url = _obtener_modulo_url()
+    estacion_url_key = modulo_a_estacion_key(modulo_url) if modulo_url else ""
+
     with st.container(border=True):
         col_l, col_r = st.columns([1, 4], vertical_alignment="center")
         with col_l:
             _render_logo(width=140)
         with col_r:
-            st.markdown("## NEXTURA CONTROL")
+            st.markdown('<h2 translate="no" class="notranslate" style="margin:0;">NEXTURA CONTROL</h2>', unsafe_allow_html=True)
             st.caption("Sistema Integrado de Posta Operativa por Estaciones · MYD")
+
+    if modulo_url and not estacion_url_key:
+        st.error(f"Módulo '{modulo_url}' no reconocido en el sistema.")
+        return
+
+    if modulo_url and not modulo_esta_habilitado(modulo_url):
+        st.error("Módulo no habilitado en su plan actual. Contacte a Nextura Control.")
+        return
+
+    usuarios_sheets = leer_usuarios_sheets()
 
     with st.container(border=True):
         st.markdown("#### 🔐 Inicio de Sesión por Estación")
-        st.write("Seleccione su estación de trabajo y la jornada operativa para ingresar al perfil correspondiente.")
+        if modulo_url:
+            st.write("Ingrese sus credenciales para acceder al módulo asignado.")
+        else:
+            st.write("Ingrese sus credenciales y seleccione la jornada operativa.")
 
-        # Nombres de estaciones exactos en español sin números
         estaciones_keys = [
             "FACTURACION_RUTA",
             "PREPARACION_PEDIDOS",
             "VERIFICACION_EMPAQUE",
             "RECEPCION_CIERRE",
             "RUTA_DOMICILIARIOS",
-        "SUPERVISION_GENERAL",
+            "SUPERVISION_GENERAL",
         ]
-        if "SUPERVISION_GENERAL" not in CREDENCIALES_ESTACIONES:
-            _b = CREDENCIALES_ESTACIONES.get("SUPERVISION") or CREDENCIALES_ESTACIONES.get("ADMIN") or {}
-            CREDENCIALES_ESTACIONES["SUPERVISION_GENERAL"] = {
-                "nombre": _b.get("nombre", "Supervisión General"),
-                "icono": _b.get("icono", "📊"),
-                "descripcion": _b.get("descripcion", "Resumen general de operación, ventas AM/PM, devoluciones e inventario"),
-                "usuario": _b.get("usuario", "admin"),
-                "password": _b.get("password", "admin123"),
-            }
         opciones_map = {
             f"{CREDENCIALES_ESTACIONES[k]['icono']} {CREDENCIALES_ESTACIONES[k]['nombre']}": k
             for k in estaciones_keys
         }
 
         col_est, col_jor = st.columns([3, 1])
+        estacion_key = "FACTURACION_RUTA"
         with col_est:
-            estacion_sel_label = st.selectbox(
-                "Estación de Trabajo *",
-                list(opciones_map.keys()),
-                index=0,
-            )
-            estacion_key = opciones_map[estacion_sel_label]
-            info_est = CREDENCIALES_ESTACIONES[estacion_key]
-            st.caption(f"ℹ️ {info_est['descripcion']}")
+            if estacion_url_key:
+                label_unica = f"{CREDENCIALES_ESTACIONES[estacion_url_key]['icono']} {CREDENCIALES_ESTACIONES[estacion_url_key]['nombre']}"
+                st.selectbox(
+                    "Estación de Trabajo *",
+                    [label_unica],
+                    index=0,
+                    disabled=True,
+                )
+                estacion_key = estacion_url_key
+                info_est = CREDENCIALES_ESTACIONES[estacion_key]
+                st.caption(f"ℹ️ {info_est['descripcion']}")
+            elif usuarios_sheets:
+                st.text_input(
+                    "Estación de Trabajo",
+                    value="Asignación automática según usuario",
+                    disabled=True,
+                )
+                info_est = {"usuario": "usuario", "descripcion": "El sistema dirigirá automáticamente a su estación asignada."}
+            else:
+                estacion_sel_label = st.selectbox(
+                    "Estación de Trabajo *",
+                    list(opciones_map.keys()),
+                    index=0,
+                )
+                estacion_key = opciones_map[estacion_sel_label]
+                info_est = CREDENCIALES_ESTACIONES[estacion_key]
+                st.caption(f"ℹ️ {info_est['descripcion']}")
 
         with col_jor:
             jornada = st.selectbox("Jornada *", ["AM", "PM"], index=0)
@@ -198,35 +242,41 @@ def _render_pantalla_login():
 
         st.write("")
         if st.button("🚀 Ingresar a la Estación", type="primary", use_container_width=True):
-            valido, msg, data = verificar_credenciales(
-                estacion_key=estacion_key,
+            valido, msg, data = verificar_credenciales_modular(
                 usuario_input=usuario_input,
                 password_input=password_input,
+                modulo_url=modulo_url,
+                estacion_fallback=estacion_key,
             )
             if valido and data:
+                est_asignada_key = data.get("estacion_key", estacion_key)
                 st.session_state["autenticado"] = True
-                st.session_state["estacion_activa"] = estacion_key
+                st.session_state["estacion_activa"] = est_asignada_key
+                st.session_state["modulo_activo"] = data.get("modulo_key") or estacion_a_modulo_key(est_asignada_key)
                 st.session_state["nombre_estacion"] = data["nombre"]
                 st.session_state["jornada_activa"] = jornada
-                st.session_state["usuario_activo"] = usuario_input.strip()
+                st.session_state["usuario_activo"] = data["usuario"]
+                st.session_state["usuario_actual"] = data["usuario"]
+                st.session_state["nombre_responsable"] = data.get("nombre_completo") or data["usuario"]
                 st.session_state["rol_activo"] = data.get("rol", "operario")
                 st.session_state["sonido_activo"] = True
-                st.success(f"Bienvenido. Acceso a {data['nombre']}.")
+                st.success(f"Bienvenido, {st.session_state['nombre_responsable']}. Acceso a {data['nombre']}.")
                 st.rerun()
             else:
                 st.error(f"❌ {msg}")
 
-        with st.expander("🔑 Credenciales por Defecto (Para pruebas)"):
-            st.markdown(
-                """
-                - **Facturación y Ruta:** `facturacion` / `fac123`
-                - **Preparación de Pedidos:** `picking` / `pick123`
-                - **Verificación, Empaque y Foto:** `empaque` / `emp123`
-                - **Recepción, Devoluciones y Cierre:** `cierre` / `cie123`
-                - **Ruta Domiciliarios:** `domi1` / `ruta123`
-                - **Supervisión General:** `admin` / `admin123`
-                """
-            )
+        if not usuarios_sheets:
+            with st.expander("🔑 Credenciales por Defecto (Para pruebas)"):
+                st.markdown(
+                    """
+                    - **Facturación y Ruta:** `facturacion` / `fac123`
+                    - **Preparación de Pedidos:** `picking` / `pick123`
+                    - **Verificación, Empaque y Foto:** `empaque` / `emp123`
+                    - **Recepción, Devoluciones y Cierre:** `cierre` / `cie123`
+                    - **Ruta Domiciliarios:** `domi1` / `ruta123`
+                    - **Supervisión General:** `admin` / `admin123`
+                    """
+                )
 
 
 def _render_encabezado_estacion():
@@ -234,7 +284,8 @@ def _render_encabezado_estacion():
     est_key = normalizar_clave_estacion(st.session_state.get("estacion_activa", "FACTURACION_RUTA"))
     est_nombre = CREDENCIALES_ESTACIONES.get(est_key, {}).get("nombre", st.session_state.get("nombre_estacion", "Estación"))
     jornada = st.session_state.get("jornada_activa", "AM")
-    usuario = st.session_state.get("usuario_activo", "Operario")
+    usuario = st.session_state.get("usuario_actual") or st.session_state.get("usuario_activo", "Operario")
+    responsable = st.session_state.get("nombre_responsable") or usuario
     rol = st.session_state.get("rol_activo", "operario")
 
     with st.container(border=True):
@@ -244,10 +295,10 @@ def _render_encabezado_estacion():
             _render_logo(width=110)
 
         with col_info:
-            st.markdown(f"### NEXTURA CONTROL")
+            st.markdown('<h3 translate="no" class="notranslate" style="margin:0;">NEXTURA CONTROL</h3>', unsafe_allow_html=True)
             st.markdown(
-                f"<span class='station-badge'>{est_nombre}</span> · "
-                f"**Jornada:** `{jornada}` | **Operario:** `{usuario}`",
+                f"<span class='station-badge notranslate' translate='no'>{est_nombre}</span> · "
+                f"**Jornada:** `{jornada}` | **Responsable:** `{responsable}` (`{usuario}`)",
                 unsafe_allow_html=True,
             )
 
@@ -293,8 +344,11 @@ def _render_encabezado_estacion():
 
 
 def main():
-    # 1. Asegurar base de datos inicializada y restaurar desde Google Sheets antes de renderizar
+    # 1. Asegurar base de datos inicializada, estructura de Sheets y restaurar desde Google Sheets
     init_db()
+    if "sheets_estructura_inicializada" not in st.session_state:
+        inicializar_estructura_sheets()
+        st.session_state["sheets_estructura_inicializada"] = True
     if "sheets_restaurado" not in st.session_state:
         restaurar_desde_sheets_si_vacio()
         st.session_state["sheets_restaurado"] = True
@@ -304,13 +358,22 @@ def main():
         _render_pantalla_login()
         return
 
-    # 3. Encabezado corporativo de sesión
-    _render_encabezado_estacion()
-
-    # 4. Enrutamiento exclusivo por Estación (con soporte de claves semánticas e históricas)
+    # 3. Verificar que el módulo activo siga habilitado en Config_Modulos
     estacion_activa_raw = st.session_state.get("estacion_activa", "FACTURACION_RUTA")
     estacion_activa = normalizar_clave_estacion(estacion_activa_raw)
-    usuario_activo = st.session_state.get("usuario_activo", "Operario")
+    modulo_clave = st.session_state.get("modulo_activo") or estacion_a_modulo_key(estacion_activa)
+    if modulo_clave and not modulo_esta_habilitado(modulo_clave):
+        st.error("Módulo no habilitado en su plan actual. Contacte a Nextura Control.")
+        if st.button("🚪 Cerrar sesión"):
+            cerrar_sesion()
+            st.rerun()
+        return
+
+    # 4. Encabezado corporativo de sesión
+    _render_encabezado_estacion()
+
+    # 5. Enrutamiento exclusivo por Estación (con soporte de claves semánticas e históricas)
+    usuario_activo = st.session_state.get("usuario_actual") or st.session_state.get("usuario_activo", "Operario")
     jornada_activa = st.session_state.get("jornada_activa", "AM")
     sonido_activo = st.session_state.get("sonido_activo", True)
 
@@ -346,28 +409,10 @@ def main():
                 sonido_activo=sonido_activo,
             )
         elif estacion_activa in ("SUPERVISION_GENERAL", "SUPERVISION") or "Supervisión" in str(estacion_activa):
-            render_estacion_supervisor(st.session_state.get("usuario", "admin"), st.session_state.get("jornada", "AM"), st.session_state.get("sonido_activo", True))
+            render_estacion_supervisor(usuario_activo, jornada_activa, sonido_activo)
         else:
             st.error("Estación operativa no válida.")
 
 
 if __name__ == "__main__":
     main()
-
-
-if "CREDENCIALES_ESTACIONES" in globals() and isinstance(CREDENCIALES_ESTACIONES, dict):
-    if "SUPERVISION_GENERAL" not in CREDENCIALES_ESTACIONES:
-        _sup_base = (
-            CREDENCIALES_ESTACIONES.get("SUPERVISION")
-            or CREDENCIALES_ESTACIONES.get("ADMIN")
-            or {}
-        )
-        CREDENCIALES_ESTACIONES["SUPERVISION_GENERAL"] = {
-            "nombre": _sup_base.get("nombre", "Supervisión General"),
-            "icono": _sup_base.get("icono", "📊"),
-            "descripcion": _sup_base.get(
-                "descripcion",
-                "Resumen general de operación, ventas AM/PM, devoluciones e inventario",
-            ),
-            "usuario": _sup_base.get("usuario", "admin"),
-        }

@@ -13,6 +13,7 @@ from core.sheets_sync import (
     sincronizar_movimiento_a_sheets,
     sincronizar_devolucion_a_sheets,
     sincronizar_liquidacion_a_sheets,
+    registrar_bitacora_movimiento,
 )
 from core.scan_engine import ScanEngine
 
@@ -320,6 +321,13 @@ def procesar_devolucion_revision(
                 estado="APROBADO_STOCK",
                 usuario_revision=usuario,
             )
+            registrar_bitacora_movimiento(
+                factura=dev["numero_factura"],
+                estacion="cierre",
+                accion="DEVOLUCION_APROBADA",
+                detalle=f"SKU {sku} Lote {lote} x{cant} reintegrado a {ubicacion_reintegro}",
+                usuario=usuario,
+            )
 
             return True, f"✅ Devolución de Factura {dev['numero_factura']} APROBADA. Se sumaron automáticamente +{cant} UND de {sku} al stock disponible en {ubicacion_reintegro}."
 
@@ -350,6 +358,13 @@ def procesar_devolucion_revision(
                 domiciliario=dev["domiciliario"] or "Sin domiciliario",
                 estado="RECHAZADO_MERMA",
                 usuario_revision=usuario,
+            )
+            registrar_bitacora_movimiento(
+                factura=dev["numero_factura"],
+                estacion="cierre",
+                accion="DEVOLUCION_RECHAZADA",
+                detalle=f"SKU {sku} x{cant} enviado a merma ({dev['motivo']})",
+                usuario=usuario,
             )
 
             return True, f"⚠️ Devolución de Factura {dev['numero_factura']} RECHAZADA. Se asentó como merma sin sumar a stock disponible."
@@ -442,6 +457,13 @@ def liquidar_caja_domiciliario(
             total_esperado=total_esperado,
             diferencia=diferencia,
             usuario_cierre=usuario_cierre,
+        )
+        registrar_bitacora_movimiento(
+            factura=f"CIERRE-{domiciliario}",
+            estacion="cierre",
+            accion="LIQUIDACION_CAJA",
+            detalle=f"Jornada {jornada} | Entregados: {entregados} | Devueltos: {devueltos} | Recaudado: ${total_recaudado:,.0f}",
+            usuario=usuario_cierre,
         )
 
         resumen = {

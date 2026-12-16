@@ -36,6 +36,51 @@ FACTURAS_HEADERS = [
     "Usuario Empaque",
     "Jornada",
     "Fecha Entrega",
+    "Responsable",
+    "Fecha Actualización",
+]
+
+USUARIOS_HEADERS = [
+    "usuario",
+    "password",
+    "nombre_completo",
+    "estacion",
+    "activo",
+    "empresa",
+]
+
+USUARIOS_INICIALES = [
+    ["admin_norma", "Norma2026*", "Norma Machado", "supervisor", "SI", "Distribuciones M&D"],
+    ["facturacion1", "Md2026*", "Facturación 1", "facturacion", "SI", "Distribuciones M&D"],
+    ["alistamiento1", "Md2026*", "Alistamiento 1", "preparacion", "SI", "Distribuciones M&D"],
+    ["empaque1", "Md2026*", "Empaque 1", "empaque", "SI", "Distribuciones M&D"],
+    ["domi_carlos", "1234", "Carlos (Domiciliario)", "domiciliario", "SI", "Distribuciones M&D"],
+    ["cierre1", "Md2026*", "Cierre 1", "cierre", "SI", "Distribuciones M&D"],
+]
+
+CONFIG_MODULOS_HEADERS = [
+    "modulo_key",
+    "nombre_visible",
+    "habilitado",
+]
+
+CONFIG_MODULOS_INICIALES = [
+    ["facturacion", "Facturación y Ruta", "SI"],
+    ["preparacion", "Preparación de Pedidos", "SI"],
+    ["empaque", "Verificación, Empaque y Foto", "SI"],
+    ["domiciliario", "Ruta Domiciliarios", "SI"],
+    ["cierre", "Recepción, Devoluciones y Cierre", "SI"],
+    ["supervisor", "Supervisión General / Admin", "SI"],
+]
+
+BITACORA_HEADERS = [
+    "fecha_hora",
+    "factura",
+    "estacion",
+    "accion",
+    "usuario",
+    "nombre_responsable",
+    "detalle",
 ]
 
 
@@ -126,6 +171,8 @@ def sincronizar_factura_a_sheets(
     jornada: str = "AM",
     usuario_empaque: str = "",
     fecha_entrega: str = "",
+    responsable: str = "",
+    fecha_hora: str = "",
 ) -> Tuple[bool, str]:
     """Sincroniza o actualiza el registro de una factura con Google Sheets alineado por encabezados."""
     spreadsheet, err = get_spreadsheet_client()
@@ -160,7 +207,25 @@ def sincronizar_factura_a_sheets(
 
     try:
         ws = _obtener_o_crear_hoja(spreadsheet, "Facturas", FACTURAS_HEADERS)
-        headers = ws.row_values(1) or FACTURAS_HEADERS
+        headers = ws.row_values(1) or list(FACTURAS_HEADERS)
+        extras_faltantes = [h for h in ("Responsable", "Fecha Actualización") if h not in headers]
+        if extras_faltantes:
+            headers = list(headers) + extras_faltantes
+            end_hdr = gspread.utils.rowcol_to_a1(1, len(headers))
+            ws.update(f"A1:{end_hdr}", [headers], value_input_option="USER_ENTERED")
+
+        ahora_act = fecha_hora or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        resp_actual = responsable or ""
+        if not resp_actual:
+            try:
+                resp_actual = str(
+                    st.session_state.get("nombre_responsable")
+                    or st.session_state.get("usuario_actual")
+                    or usuario
+                    or ""
+                ).strip()
+            except Exception:
+                resp_actual = usuario
 
         valores_por_col = {
             "Fecha": fecha_creacion,
@@ -179,6 +244,8 @@ def sincronizar_factura_a_sheets(
             "Usuario Empaque": usuario_empaque or (usuario if estado in ("EN_RUTA", "ENTREGADO", "DEVUELTO") else ""),
             "Jornada": jornada,
             "Fecha Entrega": fecha_entrega,
+            "Responsable": resp_actual,
+            "Fecha Actualización": ahora_act,
         }
         fila = [valores_por_col.get(h, "") for h in headers]
 
@@ -750,3 +817,269 @@ def restaurar_desde_sheets_si_vacio() -> Tuple[bool, str]:
         return False, f"Error restaurando desde Google Sheets: {str(e)}"
     finally:
         conn.close()
+
+
+
+# ==============================================================================
+# AUTO-INICIALIZACIÓN, CONFIGURACIÓN MODULAR Y BITÁCORA DE MOVIMIENTOS
+# ==============================================================================
+
+def _asegurar_hoja_con_semilla(
+    spreadsheet,
+    titulo: str,
+    encabezados: List[str],
+    filas_iniciales: Optional[List[List[Any]]] = None,
+) -> None:
+    """Crea la pestaña si no existe y escribe encabezados + filas semilla si la fila 1 está vacía."""
+    try:
+        ws = spreadsheet.worksheet(titulo)
+    except Exception:
+        ws = spreadsheet.add_worksheet(
+            title=titulo,
+            rows=2000,
+            cols=max(12, len(encabezados) + 2),
+        )
+        ws.append_row(encabezados, value_input_option="USER_ENTERED")
+        if filas_iniciales:
+            ws.append_rows(filas_iniciales, value_input_option="USER_ENTERED")
+        return
+
+    fila1 = ws.row_values(1)
+    if not fila1:
+        ws.append_row(encabezados, value_input_option="USER_ENTERED")
+        if filas_iniciales:
+            ws.append_rows(filas_iniciales, value_input_option="USER_ENTERED")
+
+
+def inicializar_estructura_sheets() -> Tuple[bool, str]:
+    """Verifica y auto-inicializa Usuarios, Config_Modulos y Bitacora_Movimientos en Google Sheets."""
+    spreadsheet, err = get_spreadsheet_client()
+    if err or spreadsheet is None:
+        return False, err or "Google Sheets no disponible."
+
+    try:
+        _asegurar_hoja_con_semilla(
+            spreadsheet,
+            "Usuarios",
+            USUARIOS_HEADERS,
+            USUARIOS_INICIALES,
+        )
+        _asegurar_hoja_con_semilla(
+            spreadsheet,
+            "Config_Modulos",
+            CONFIG_MODULOS_HEADERS,
+            CONFIG_MODULOS_INICIALES,
+        )
+        _asegurar_hoja_con_semilla(
+            spreadsheet,
+            "Bitacora_Movimientos",
+            BITACORA_HEADERS,
+            None,
+        )
+        return True, "Estructura de Google Sheets verificada e inicializada."
+    except Exception as e:
+        return False, f"Error inicializando estructura en Google Sheets: {str(e)}"
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def leer_usuarios_sheets() -> List[Dict[str, Any]]:
+    """Lee la pestaña Usuarios desde Google Sheets con caché de 60 segundos."""
+    spreadsheet, err = get_spreadsheet_client()
+    if err or spreadsheet is None:
+        return []
+    try:
+        ws = spreadsheet.worksheet("Usuarios")
+        registros = ws.get_all_records()
+        resultado: List[Dict[str, Any]] = []
+        for r in registros:
+            usr = str(r.get("usuario", "")).strip()
+            if not usr:
+                continue
+            resultado.append({
+                "usuario": usr,
+                "password": str(r.get("password", "")).strip(),
+                "nombre_completo": str(r.get("nombre_completo", "")).strip() or usr,
+                "estacion": str(r.get("estacion", "")).strip().lower(),
+                "activo": str(r.get("activo", "SI")).strip().upper(),
+                "empresa": str(r.get("empresa", "Distribuciones M&D")).strip(),
+            })
+        return resultado
+    except Exception:
+        return []
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def leer_config_modulos_sheets() -> List[Dict[str, Any]]:
+    """Lee la pestaña Config_Modulos desde Google Sheets con caché de 60 segundos."""
+    spreadsheet, err = get_spreadsheet_client()
+    if err or spreadsheet is None:
+        return []
+    try:
+        ws = spreadsheet.worksheet("Config_Modulos")
+        registros = ws.get_all_records()
+        resultado: List[Dict[str, Any]] = []
+        for r in registros:
+            key = str(r.get("modulo_key", "")).strip().lower()
+            if not key:
+                continue
+            resultado.append({
+                "modulo_key": key,
+                "nombre_visible": str(r.get("nombre_visible", key)).strip(),
+                "habilitado": str(r.get("habilitado", "SI")).strip().upper(),
+            })
+        return resultado
+    except Exception:
+        return []
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def leer_bitacora_movimientos_sheets() -> List[Dict[str, Any]]:
+    """Lee la pestaña Bitacora_Movimientos desde Google Sheets con caché de 60 segundos."""
+    spreadsheet, err = get_spreadsheet_client()
+    if err or spreadsheet is None:
+        return []
+    try:
+        ws = spreadsheet.worksheet("Bitacora_Movimientos")
+        registros = ws.get_all_records()
+        return [dict(r) for r in registros if any(str(v).strip() for v in r.values())]
+    except Exception:
+        return []
+
+
+def modulo_esta_habilitado(modulo_key: str) -> bool:
+    """Verifica si un módulo está habilitado ('SI') en Config_Modulos. Si no hay conexión, permite acceso."""
+    clave = (modulo_key or "").strip().lower()
+    if not clave:
+        return True
+    modulos = leer_config_modulos_sheets()
+    if not modulos:
+        return True
+    for m in modulos:
+        if m["modulo_key"] == clave:
+            return m["habilitado"] == "SI"
+    return True
+
+
+def crear_usuario_sheets(
+    usuario: str,
+    password: str,
+    nombre_completo: str,
+    estacion: str,
+    activo: str = "SI",
+    empresa: str = "Distribuciones M&D",
+) -> Tuple[bool, str]:
+    """Crea un nuevo usuario directamente en la pestaña Usuarios de Google Sheets."""
+    usr = (usuario or "").strip()
+    pwd = (password or "").strip()
+    nom = (nombre_completo or "").strip() or usr
+    est = (estacion or "").strip().lower()
+    act = "SI" if (activo or "SI").strip().upper() == "SI" else "NO"
+    emp = (empresa or "Distribuciones M&D").strip()
+
+    if not usr or not pwd or not est:
+        return False, "Usuario, contraseña y estación son obligatorios."
+
+    spreadsheet, err = get_spreadsheet_client()
+    if err or spreadsheet is None:
+        return False, err or "Google Sheets no disponible."
+
+    try:
+        _asegurar_hoja_con_semilla(spreadsheet, "Usuarios", USUARIOS_HEADERS, USUARIOS_INICIALES)
+        ws = spreadsheet.worksheet("Usuarios")
+        existentes = ws.get_all_records()
+        for r in existentes:
+            if str(r.get("usuario", "")).strip().lower() == usr.lower():
+                return False, f"El usuario '{usr}' ya existe en Google Sheets."
+
+        ws.append_row([usr, pwd, nom, est, act, emp], value_input_option="USER_ENTERED")
+        leer_usuarios_sheets.clear()
+        return True, f"Usuario '{usr}' creado exitosamente."
+    except Exception as e:
+        return False, f"Error creando usuario en Google Sheets: {str(e)}"
+
+
+def actualizar_estado_usuario_sheets(usuario: str, activo: str) -> Tuple[bool, str]:
+    """Activa ('SI') o desactiva ('NO') un usuario en la pestaña Usuarios de Google Sheets."""
+    usr = (usuario or "").strip()
+    nuevo_estado = "SI" if (activo or "").strip().upper() == "SI" else "NO"
+    spreadsheet, err = get_spreadsheet_client()
+    if err or spreadsheet is None:
+        return False, err or "Google Sheets no disponible."
+
+    try:
+        ws = spreadsheet.worksheet("Usuarios")
+        headers = ws.row_values(1) or USUARIOS_HEADERS
+        col_usr = headers.index("usuario") + 1
+        col_act = headers.index("activo") + 1
+        col_vals = ws.col_values(col_usr)
+        for idx in range(1, len(col_vals)):
+            if str(col_vals[idx]).strip().lower() == usr.lower():
+                ws.update_cell(idx + 1, col_act, nuevo_estado)
+                leer_usuarios_sheets.clear()
+                return True, f"Usuario '{usr}' actualizado a activo={nuevo_estado}."
+        return False, f"Usuario '{usr}' no encontrado."
+    except Exception as e:
+        return False, f"Error actualizando usuario: {str(e)}"
+
+
+def actualizar_estado_modulo_sheets(modulo_key: str, habilitado: str) -> Tuple[bool, str]:
+    """Habilita ('SI') o deshabilita ('NO') un módulo en Config_Modulos de Google Sheets."""
+    clave = (modulo_key or "").strip().lower()
+    nuevo_estado = "SI" if (habilitado or "").strip().upper() == "SI" else "NO"
+    spreadsheet, err = get_spreadsheet_client()
+    if err or spreadsheet is None:
+        return False, err or "Google Sheets no disponible."
+
+    try:
+        ws = spreadsheet.worksheet("Config_Modulos")
+        headers = ws.row_values(1) or CONFIG_MODULOS_HEADERS
+        col_key = headers.index("modulo_key") + 1
+        col_hab = headers.index("habilitado") + 1
+        col_vals = ws.col_values(col_key)
+        for idx in range(1, len(col_vals)):
+            if str(col_vals[idx]).strip().lower() == clave:
+                ws.update_cell(idx + 1, col_hab, nuevo_estado)
+                leer_config_modulos_sheets.clear()
+                return True, f"Módulo '{clave}' actualizado a habilitado={nuevo_estado}."
+        return False, f"Módulo '{clave}' no encontrado."
+    except Exception as e:
+        return False, f"Error actualizando módulo: {str(e)}"
+
+
+def registrar_bitacora_movimiento(
+    factura: str,
+    estacion: str,
+    accion: str,
+    detalle: str = "",
+    usuario: str = "",
+    nombre_responsable: str = "",
+) -> Tuple[bool, str]:
+    """Agrega una fila en Bitacora_Movimientos con trazabilidad del responsable."""
+    spreadsheet, err = get_spreadsheet_client()
+    if err or spreadsheet is None:
+        return False, err or "Google Sheets no disponible."
+
+    usr = (usuario or "").strip()
+    resp = (nombre_responsable or "").strip()
+    try:
+        if not usr:
+            usr = str(st.session_state.get("usuario_actual") or st.session_state.get("usuario_activo") or "Sistema").strip()
+        if not resp:
+            resp = str(st.session_state.get("nombre_responsable") or usr).strip()
+    except Exception:
+        if not usr:
+            usr = "Sistema"
+        if not resp:
+            resp = usr
+
+    ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        ws = _obtener_o_crear_hoja(spreadsheet, "Bitacora_Movimientos", BITACORA_HEADERS)
+        ws.append_row(
+            [ahora, str(factura or "").strip(), str(estacion or "").strip(), str(accion or "").strip(), usr, resp, str(detalle or "").strip()],
+            value_input_option="USER_ENTERED",
+        )
+        leer_bitacora_movimientos_sheets.clear()
+        return True, "Movimiento registrado en Bitacora_Movimientos."
+    except Exception as e:
+        return False, f"Error registrando en Bitacora_Movimientos: {str(e)}"
