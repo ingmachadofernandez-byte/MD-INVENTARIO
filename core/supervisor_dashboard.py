@@ -915,7 +915,72 @@ def _render_carga_pool_facturas_supervisor() -> None:
         unsafe_allow_html=True,
     )
 
+    st.markdown(
+    """
+    <style>
+    div[data-testid="stTextArea"] textarea {
+        background-color: #FFFFFF !important;
+        color: #0F172A !important;
+        border: 1.5px solid #94A3B8 !important;
+        border-radius: 8px !important;
+        font-size: 0.95rem !important;
+        min-height: 120px !important;
+    }
+    div[data-testid="stTextArea"] textarea::placeholder {
+        color: #64748B !important;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 tab_xl, tab_file, tab_ind = st.tabs(["Pegar desde Excel (Múltiples)", "Subir Archivo Excel", "Carga Rápida Individual"])
+with tab_file:
+up_excel = st.file_uploader(
+    "Selecciona tu archivo Excel o CSV del turno",
+    type=["xlsx", "xls", "csv"],
+    key="sup_pool_excel_file",
+)
+if up_excel is not None:
+    try:
+        import pandas as pd
+        if up_excel.name.lower().endswith(".csv"):
+            df_up = pd.read_csv(up_excel, dtype=str)
+        else:
+            df_up = pd.read_excel(up_excel, dtype=str)
+        df_up = df_up.dropna(how="all")
+        st.dataframe(df_up.head(10), use_container_width=True, hide_index=True)
+        cols = list(df_up.columns)
+        col_fac = st.selectbox("Columna con N.° de Factura", cols, index=0, key="sup_col_fac")
+        cols_val = ["(Sin valor / $0)"] + cols
+        col_val = st.selectbox("Columna con Valor (opcional)", cols_val, index=0, key="sup_col_val")
+        if st.button("Cargar Archivo al Pool", type="primary", use_container_width=True, key="sup_btn_excel_file"):
+            items_f = []
+            for _, row in df_up.iterrows():
+                fac_v = str(row.get(col_fac, "") or "").strip().upper()
+                if not fac_v or fac_v.lower() == "nan":
+                    continue
+                val_f = 0.0
+                if col_val != "(Sin valor / $0)":
+                    raw_v = str(row.get(col_val, "") or "").strip()
+                    cleaned_v = "".join(ch for ch in raw_v if ch.isdigit() or ch in ".,")
+                    if "," in cleaned_v and "." in cleaned_v:
+                        cleaned_v = cleaned_v.replace(".", "").replace(",", ".")
+                    elif "," in cleaned_v:
+                        cleaned_v = cleaned_v.replace(",", ".")
+                    try:
+                        val_f = float(cleaned_v) if cleaned_v else 0.0
+                    except Exception:
+                        val_f = 0.0
+                items_f.append((fac_v, val_f))
+            if not items_f:
+                st.warning("No se encontraron numeros de factura validos en la columna seleccionada.")
+            else:
+                n_f = _guardar_en_pool(items_f)
+                st.session_state["sup_pool_flash"] = ("success", f"{n_f} factura(s) cargada(s) desde {up_excel.name} al pool ({est_pool} / {jor_pool}).")
+                st.rerun()
+    except Exception as exc:
+        st.error(f"No se pudo leer el archivo: {exc}")
+
 
 with tab_file:
     up_excel = st.file_uploader(
