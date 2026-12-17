@@ -933,212 +933,67 @@ def _render_carga_pool_facturas_supervisor() -> None:
     """,
     unsafe_allow_html=True,
 )
-tab_xl, tab_file, tab_ind = st.tabs(["Pegar desde Excel (Múltiples)", "Subir Archivo Excel", "Carga Rápida Individual"])
-with tab_file:
-up_excel = st.file_uploader(
-    "Selecciona tu archivo Excel o CSV del turno",
-    type=["xlsx", "xls", "csv"],
-    key="sup_pool_excel_file",
-)
-if up_excel is not None:
-    try:
-        import pandas as pd
-        if up_excel.name.lower().endswith(".csv"):
-            df_up = pd.read_csv(up_excel, dtype=str)
-        else:
-            df_up = pd.read_excel(up_excel, dtype=str)
-        df_up = df_up.dropna(how="all")
-        st.dataframe(df_up.head(10), use_container_width=True, hide_index=True)
-        cols = list(df_up.columns)
-        col_fac = st.selectbox("Columna con N.° de Factura", cols, index=0, key="sup_col_fac")
-        cols_val = ["(Sin valor / $0)"] + cols
-        col_val = st.selectbox("Columna con Valor (opcional)", cols_val, index=0, key="sup_col_val")
-        if st.button("Cargar Archivo al Pool", type="primary", use_container_width=True, key="sup_btn_excel_file"):
-            items_f = []
-            for _, row in df_up.iterrows():
-                fac_v = str(row.get(col_fac, "") or "").strip().upper()
-                if not fac_v or fac_v.lower() == "nan":
-                    continue
-                val_f = 0.0
-                if col_val != "(Sin valor / $0)":
-                    raw_v = str(row.get(col_val, "") or "").strip()
-                    cleaned_v = "".join(ch for ch in raw_v if ch.isdigit() or ch in ".,")
-                    if "," in cleaned_v and "." in cleaned_v:
-                        cleaned_v = cleaned_v.replace(".", "").replace(",", ".")
-                    elif "," in cleaned_v:
-                        cleaned_v = cleaned_v.replace(",", ".")
-                    try:
-                        val_f = float(cleaned_v) if cleaned_v else 0.0
-                    except Exception:
-                        val_f = 0.0
-                items_f.append((fac_v, val_f))
-            if not items_f:
-                st.warning("No se encontraron numeros de factura validos en la columna seleccionada.")
-            else:
-                n_f = _guardar_en_pool(items_f)
-                st.session_state["sup_pool_flash"] = ("success", f"{n_f} factura(s) cargada(s) desde {up_excel.name} al pool ({est_pool} / {jor_pool}).")
-                st.rerun()
-    except Exception as exc:
-        st.error(f"No se pudo leer el archivo: {exc}")
+  st.markdown(
+      """<style>
+      div[data-testid="stTextArea"] textarea {
+          background-color: #FFFFFF !important;
+          color: #0F172A !important;
+          border: 1.5px solid #94A3B8 !important;
+          border-radius: 8px !important;
+          font-size: 0.95rem !important;
+          min-height: 120px !important;
+      }
+      </style>""",
+      unsafe_allow_html=True,
+  )
+  tab_xl, tab_file, tab_ind = st.tabs(["Pegar desde Excel (Múltiples)", "Subir Archivo Excel", "Carga Rápida Individual"])
 
-
-with tab_file:
-    up_excel = st.file_uploader(
-        "Selecciona tu archivo Excel o CSV del turno",
-        type=["xlsx", "xls", "csv"],
-        key="sup_pool_excel_file",
-    )
-    if up_excel is not None:
-        try:
-            import pandas as pd
-            if up_excel.name.lower().endswith(".csv"):
-                df_up = pd.read_csv(up_excel, dtype=str)
-            else:
-                df_up = pd.read_excel(up_excel, dtype=str)
-            df_up = df_up.dropna(how="all")
-            st.dataframe(df_up.head(10), use_container_width=True, hide_index=True)
-            cols = list(df_up.columns)
-            col_fac = st.selectbox("Columna con N.° de Factura", cols, index=0, key="sup_col_fac")
-            cols_val = ["(Sin valor / $0)"] + cols
-            col_val = st.selectbox("Columna con Valor (opcional)", cols_val, index=0, key="sup_col_val")
-            if st.button("Cargar Archivo al Pool", type="primary", use_container_width=True, key="sup_btn_excel_file"):
-                items_f = []
-                for _, row in df_up.iterrows():
-                    fac_v = str(row.get(col_fac, "") or "").strip().upper()
-                    if not fac_v or fac_v.lower() == "nan":
-                        continue
-                    val_f = 0.0
-                    if col_val != "(Sin valor / $0)":
-                        raw_v = str(row.get(col_val, "") or "").strip()
-                        cleaned_v = "".join(ch for ch in raw_v if ch.isdigit() or ch in ".,")
-                        if "," in cleaned_v and "." in cleaned_v:
-                            cleaned_v = cleaned_v.replace(".", "").replace(",", ".")
-                        elif "," in cleaned_v:
-                            cleaned_v = cleaned_v.replace(",", ".")
-                        try:
-                            val_f = float(cleaned_v) if cleaned_v else 0.0
-                        except Exception:
-                            val_f = 0.0
-                    items_f.append((fac_v, val_f))
-                if not items_f:
-                    st.warning("No se encontraron números de factura válidos en la columna seleccionada.")
-                else:
-                    n_f = _guardar_en_pool(items_f)
-                    st.session_state["sup_pool_flash"] = ("success", f"{n_f} factura(s) cargada(s) desde {up_excel.name} al pool ({est_pool} / {jor_pool}).")
-                    st.rerun()
-        except Exception as exc:
-            st.error(f"No se pudo leer el archivo: {exc}")
-
-
-    def _guardar_en_pool(items: list[tuple[str, float]]) -> int:
-        ahora_p = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        db_main = Path("data/nextura_control.db")
-        conn_p = sqlite3.connect(db_main)
-        cargadas = 0
-        try:
-            for fac_p, val_p in items:
-                fac_clean = str(fac_p or "").strip().upper()
-                if not fac_clean:
-                    continue
-                ex = conn_p.execute("SELECT estado FROM pedidos WHERE numero_factura = ?", (fac_clean,)).fetchone()
-                if ex:
-                    if str(ex[0] or "").upper() not in ("ENTREGADO", "EN_RUTA"):
-                        if val_p > 0:
-                            conn_p.execute(
-                                "UPDATE pedidos SET estado = ?, jornada = ?, valor_total = ?, domiciliario = '' WHERE numero_factura = ?",
-                                (est_pool, jor_pool, float(val_p), fac_clean),
-                            )
-                        else:
-                            conn_p.execute(
-                                "UPDATE pedidos SET estado = ?, jornada = ?, domiciliario = '' WHERE numero_factura = ?",
-                                (est_pool, jor_pool, fac_clean),
-                            )
-                else:
-                    conn_p.execute(
-                        """INSERT INTO pedidos (
-                            numero_factura, cliente, direccion, telefono, estado, oleada,
-                            domiciliario, jornada, fecha_creacion, usuario_creacion,
-                            total_unidades, valor_total, metodo_pago
-                        ) VALUES (?, 'Por asignar', '', '', ?, ?, '', ?, ?, ?, 1, ?, 'Efectivo')""",
-                        (fac_clean, est_pool, jor_pool, jor_pool, ahora_p, usuario_sup, float(val_p)),
-                    )
-                try:
-                    sheets_sync.sincronizar_factura_a_sheets(
-                        numero_factura=fac_clean,
-                        cliente="Por asignar",
-                        despacho=jor_pool,
-                        domiciliario="",
-                        total_unidades=1,
-                        valor_total=float(val_p),
-                        metodo_pago="Efectivo",
-                        estado=est_pool,
-                        usuario=usuario_sup,
-                        jornada=jor_pool,
-                        responsable=resp_sup,
-                    )
-                    sheets_sync.registrar_bitacora_movimiento(
-                        factura=fac_clean,
-                        estacion="supervisor",
-                        accion="CARGA_POOL_SUPERVISOR",
-                        detalle=f"Jornada {jor_pool} | Estado {est_pool} | Valor ${val_p:,.0f}",
-                        usuario=usuario_sup,
-                        nombre_responsable=resp_sup,
-                    )
-                except Exception:
-                    pass
-                cargadas += 1
-            conn_p.commit()
-        finally:
-            conn_p.close()
-        try:
-            st.cache_data.clear()
-        except Exception:
-            pass
-        return cargadas
-
-    if "sup_pool_flash" in st.session_state:
-        _pf_tipo, _pf_msg = st.session_state.pop("sup_pool_flash")
-        if _pf_tipo == "success":
-            st.success(_pf_msg)
-        else:
-            st.warning(_pf_msg)
-
-    with tab_xl:
-        with st.form("form_sup_pool_xl", clear_on_submit=True):
-            txt_xl = st.text_area(
-                "Pega o digita las facturas (N.° de Factura o Factura + Valor)",
-                placeholder="FE 28054\t145000\nFE 28055\t89000\nFE 28056",
-                height=120,
-                disabled=False,
-                key="sup_pool_excel_txt",
-            )
-            submit_xl = st.form_submit_button("Cargar Lista al Pool", type="primary", use_container_width=True)
-        if submit_xl:
-            lineas = [ln.strip() for ln in (txt_xl or "").splitlines() if ln.strip()]
-            items_xl = []
-            for ln in lineas:
-                partes = re.split(r"[\t,;]+|\s{2,}", ln)
-                if len(partes) == 1 and " " in ln:
-                    tokens = ln.rsplit(" ", 1)
-                    num_cand = re.sub(r"[^\d.]", "", tokens[1])
-                    if num_cand and len(num_cand) >= 3:
-                        partes = tokens
-                fac_x = str(partes[0]).strip().upper()
-                val_x = 0.0
-                if len(partes) > 1:
-                    vc = re.sub(r"[^\d.]", "", str(partes[1]).replace(",", ""))
-                    try:
-                        val_x = float(vc) if vc else 0.0
-                    except Exception:
-                        val_x = 0.0
-                if fac_x:
-                    items_xl.append((fac_x, val_x))
-            if not items_xl:
-                st.warning("Pega o escribe al menos un N.° de Factura.")
-            else:
-                n_ok = _guardar_en_pool(items_xl)
-                st.session_state["sup_pool_flash"] = ("success", f"{n_ok} factura(s) cargada(s) al pool en estado {est_pool} ({jor_pool}).")
-                st.rerun()
+  with tab_file:
+      up_excel = st.file_uploader(
+          "Selecciona tu archivo Excel o CSV del turno",
+          type=["xlsx", "xls", "csv"],
+          key="sup_pool_excel_file",
+      )
+      if up_excel is not None:
+          try:
+              import pandas as pd
+              if up_excel.name.lower().endswith(".csv"):
+                  df_up = pd.read_csv(up_excel, dtype=str)
+              else:
+                  df_up = pd.read_excel(up_excel, dtype=str)
+              df_up = df_up.dropna(how="all")
+              st.dataframe(df_up.head(10), use_container_width=True, hide_index=True)
+              cols = list(df_up.columns)
+              col_fac = st.selectbox("Columna con N.° de Factura", cols, index=0, key="sup_col_fac")
+              cols_val = ["(Sin valor / $0)"] + cols
+              col_val = st.selectbox("Columna con Valor (opcional)", cols_val, index=0, key="sup_col_val")
+              if st.button("Cargar Archivo al Pool", type="primary", use_container_width=True, key="sup_btn_excel_file"):
+                  items_f = []
+                  for _, row in df_up.iterrows():
+                      fac_v = str(row.get(col_fac, "") or "").strip().upper()
+                      if not fac_v or fac_v.lower() == "nan":
+                          continue
+                      val_f = 0.0
+                      if col_val != "(Sin valor / $0)":
+                          raw_v = str(row.get(col_val, "") or "").strip()
+                          cleaned_v = "".join(ch for ch in raw_v if ch.isdigit() or ch in ".,")
+                          if "," in cleaned_v and "." in cleaned_v:
+                              cleaned_v = cleaned_v.replace(".", "").replace(",", ".")
+                          elif "," in cleaned_v:
+                              cleaned_v = cleaned_v.replace(",", ".")
+                          try:
+                              val_f = float(cleaned_v) if cleaned_v else 0.0
+                          except Exception:
+                              val_f = 0.0
+                      items_f.append((fac_v, val_f))
+                  if not items_f:
+                      st.warning("No se encontraron numeros de factura validos en la columna seleccionada.")
+                  else:
+                      n_f = _guardar_en_pool(items_f)
+                      st.session_state["sup_pool_flash"] = ("success", f"{n_f} factura(s) cargada(s) desde {up_excel.name} al pool ({est_pool} / {jor_pool}).")
+                      st.rerun()
+          except Exception as exc:
+              st.error(f"No se pudo leer el archivo: {exc}")
 
     with tab_ind:
         with st.form("form_sup_pool_ind", clear_on_submit=True):
