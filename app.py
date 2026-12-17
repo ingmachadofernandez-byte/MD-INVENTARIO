@@ -131,13 +131,18 @@ st.markdown(
             transform: translateY(-1px);
         }
 
-        /* Inputs y Selects estilizados */
+        /* Inputs, TextAreas y Selects estilizados */
         div[data-baseweb="input"] > div,
+        div[data-baseweb="textarea"] > div,
         div[data-baseweb="select"] > div {
             border-radius: 9px;
             border-color: #CBD5E1;
             background-color: #FFFFFF;
             color: #0F172A;
+        }
+        div[data-baseweb="textarea"] textarea {
+            color: #0F172A !important;
+            background-color: #FFFFFF !important;
         }
 
         /* Etiquetas de filtros legibles */
@@ -197,8 +202,8 @@ def _render_pantalla_login():
         with col_l:
             _render_logo(width=140)
         with col_r:
-            st.markdown('<h2 translate="no" class="notranslate" style="margin:0;">NEXTURA CONTROL</h2>', unsafe_allow_html=True)
-            st.caption("Sistema Integrado de Posta Operativa por Estaciones · MYD")
+            st.markdown('<h2 translate="no" class="notranslate" style="margin:0;color:#0F172A;">Bienvenida a Nextura Control</h2>', unsafe_allow_html=True)
+            st.caption("Control de entregas, domicilios y cuadre diario de caja · Distribuciones M&D")
 
     if modulo_url and not estacion_url_key:
         st.error(f"Módulo '{modulo_url}' no reconocido en el sistema.")
@@ -211,11 +216,11 @@ def _render_pantalla_login():
     usuarios_sheets = leer_usuarios_sheets()
 
     with st.container(border=True):
-        st.markdown("#### 🔐 Inicio de Sesión por Estación")
+        st.markdown("#### Ingresar a tu Estación")
         if modulo_url:
-            st.write("Ingrese sus credenciales para acceder al módulo asignado.")
+            st.write("Escribe tu usuario y contraseña para comenzar tu turno.")
         else:
-            st.write("Ingrese sus credenciales y seleccione la jornada operativa.")
+            st.write("Escribe tu usuario, contraseña y elige tu jornada.")
 
         estaciones_keys = [
             "FACTURACION_RUTA",

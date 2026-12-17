@@ -963,14 +963,24 @@ def _render_carga_pool_facturas_supervisor() -> None:
             pass
         return cargadas
 
+    if "sup_pool_flash" in st.session_state:
+        _pf_tipo, _pf_msg = st.session_state.pop("sup_pool_flash")
+        if _pf_tipo == "success":
+            st.success(_pf_msg)
+        else:
+            st.warning(_pf_msg)
+
     with tab_xl:
-        txt_xl = st.text_area(
-            "Pega facturas desde Excel (N.° de Factura o Factura + Valor)",
-            placeholder="FE 28054\t145000\nFE 28055\t89000\nFE 28056",
-            height=110,
-            key="sup_pool_excel_txt",
-        )
-        if st.button("Cargar Lista al Pool", key="sup_btn_pool_xl", type="primary", use_container_width=True):
+        with st.form("form_sup_pool_xl", clear_on_submit=True):
+            txt_xl = st.text_area(
+                "Pega o digita las facturas (N.° de Factura o Factura + Valor)",
+                placeholder="FE 28054\t145000\nFE 28055\t89000\nFE 28056",
+                height=120,
+                disabled=False,
+                key="sup_pool_excel_txt",
+            )
+            submit_xl = st.form_submit_button("Cargar Lista al Pool", type="primary", use_container_width=True)
+        if submit_xl:
             lineas = [ln.strip() for ln in (txt_xl or "").splitlines() if ln.strip()]
             items_xl = []
             for ln in lineas:
@@ -991,26 +1001,28 @@ def _render_carga_pool_facturas_supervisor() -> None:
                 if fac_x:
                     items_xl.append((fac_x, val_x))
             if not items_xl:
-                st.warning("Pega al menos un N.° de Factura.")
+                st.warning("Pega o escribe al menos un N.° de Factura.")
             else:
                 n_ok = _guardar_en_pool(items_xl)
-                st.success(f"{n_ok} factura(s) cargada(s) al pool en estado {est_pool} ({jor_pool}).")
+                st.session_state["sup_pool_flash"] = ("success", f"{n_ok} factura(s) cargada(s) al pool en estado {est_pool} ({jor_pool}).")
                 st.rerun()
 
     with tab_ind:
-        ci1, ci2, ci3 = st.columns([1.5, 1, 1], vertical_alignment="bottom")
-        with ci1:
-            fac_ind = st.text_input("N.° de Factura *", placeholder="Ej: FE 28054", key="sup_pool_ind_fac")
-        with ci2:
-            val_ind = st.number_input("Valor ($) opcional", min_value=0.0, step=1000.0, format="%.0f", key="sup_pool_ind_val")
-        with ci3:
-            if st.button("Agregar Factura", key="sup_btn_pool_ind", type="primary", use_container_width=True):
-                if not fac_ind.strip():
-                    st.warning("Ingresa el N.° de Factura.")
-                else:
-                    _guardar_en_pool([(fac_ind.strip().upper(), float(val_ind))])
-                    st.success(f"Factura {fac_ind.strip().upper()} agregada al pool ({est_pool}).")
-                    st.rerun()
+        with st.form("form_sup_pool_ind", clear_on_submit=True):
+            ci1, ci2, ci3 = st.columns([1.5, 1, 1], vertical_alignment="bottom")
+            with ci1:
+                fac_ind = st.text_input("N.° de Factura *", placeholder="Ej: FE 28054", disabled=False, key="sup_pool_ind_fac")
+            with ci2:
+                val_ind = st.number_input("Valor ($) opcional", min_value=0.0, step=1000.0, format="%.0f", disabled=False, key="sup_pool_ind_val")
+            with ci3:
+                submit_ind = st.form_submit_button("Agregar Factura", type="primary", use_container_width=True)
+        if submit_ind:
+            if not fac_ind.strip():
+                st.warning("Ingresa el N.° de Factura.")
+            else:
+                _guardar_en_pool([(fac_ind.strip().upper(), float(val_ind))])
+                st.session_state["sup_pool_flash"] = ("success", f"Factura {fac_ind.strip().upper()} agregada al pool ({est_pool}).")
+                st.rerun()
 
 
 def _render_seguimiento_vivo_domiciliarios_supervisor(

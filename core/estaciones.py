@@ -1694,150 +1694,61 @@ def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) 
     _render_analitica_domiciliarios_supervisor(jornada_sup_f, domi_filtro=domi_sup_f, mostrar_tarjetas=False)
 
     st.divider()
-    tab_bit, tab_rutas = st.tabs([
-        "Trazabilidad por Responsable",
-        "Rutas y Domiciliarios",
-    ])
+    st.markdown("#### Rutas, Entregas Pendientes y Compras Externas")
+    domis_sup = ["Todos"] + obtener_domiciliarios_activos_sheets()
+    domi_sup_sel = st.selectbox(
+        "Filtrar detalle por Domiciliario",
+        domis_sup,
+        index=0,
+        key="sup_ruta_domi_sel",
+    )
 
-    with tab_bit:
-        st.markdown("#### Productividad y Bitácora de Movimientos por Responsable")
-        bitacora_raw = leer_bitacora_movimientos_sheets()
-        if bitacora_raw:
-            df_bit = pd.DataFrame(bitacora_raw)
-            if "nombre_responsable" not in df_bit.columns:
-                df_bit["nombre_responsable"] = df_bit.get("usuario", "Sin dato")
-            responsables = ["Todos"] + sorted(
-                {str(x).strip() for x in df_bit["nombre_responsable"].tolist() if str(x).strip()}
-            )
-            resp_sel = st.selectbox(
-                "Filtrar por nombre_responsable",
-                responsables,
-                index=0,
-                key="sup_filtro_responsable",
-            )
-            df_bit_f = df_bit if resp_sel == "Todos" else df_bit[df_bit["nombre_responsable"].astype(str).str.strip() == resp_sel]
-
-            # Resumen de productividad por responsable
-            df_prod = (
-                df_bit_f.groupby(["nombre_responsable", "estacion"], as_index=False)
-                .agg(Movimientos=("accion", "count"))
-                .sort_values("Movimientos", ascending=False)
-            )
-            st.markdown("**Resumen de productividad por responsable**")
-            st.dataframe(df_prod, use_container_width=True, hide_index=True, height=180)
-
-            st.markdown("**Detalle de movimientos (`Bitacora_Movimientos`)**")
-            st.dataframe(df_bit_f.iloc[::-1], use_container_width=True, hide_index=True, height=260)
-        else:
-            st.info("Aún no hay movimientos registrados en `Bitacora_Movimientos`.")
-
-    with tab_rutas:
-        st.markdown("#### Orden de Ruta y Movimientos por Domiciliario")
-        domis_sup = ["Todos"] + obtener_domiciliarios_activos_sheets()
-        col_fd, col_fr = st.columns(2)
-        with col_fd:
-            domi_sup_sel = st.selectbox(
-                "Filtrar por Domiciliario",
-                domis_sup,
-                index=0,
-                key="sup_ruta_domi_sel",
-            )
-
-        bitacora_rutas = leer_bitacora_movimientos_sheets()
-        resp_opts = ["Todos"]
-        if bitacora_rutas:
-            resp_opts += sorted(
-                {str(r.get("nombre_responsable") or "").strip() for r in bitacora_rutas if str(r.get("nombre_responsable") or "").strip()}
-            )
-        with col_fr:
-            resp_sup_sel = st.selectbox(
-                "Filtrar por nombre_responsable",
-                resp_opts,
-                index=0,
-                key="sup_ruta_resp_sel",
-            )
-
-        # 1. Orden de ruta sugerido (#1, #2, ...) para entregas pendientes EN_RUTA
-        st.markdown("**Orden sugerido de entregas pendientes (`EN_RUTA`)**")
-        if not df_ped_sup.empty:
-            df_en_ruta_sup = df_ped_sup[df_ped_sup["estado"].astype(str).str.upper().str.strip() == "EN_RUTA"].copy()
-            if not df_en_ruta_sup.empty:
-                if domi_sup_sel != "Todos":
-                    aliases_sel = {a.upper() for a in obtener_aliases_domiciliario(domi_sup_sel)}
-                    aliases_sel.add(domi_sup_sel.strip().upper())
-                    df_en_ruta_sup = df_en_ruta_sup[
-                        df_en_ruta_sup["domiciliario"].astype(str).str.strip().str.upper().isin(aliases_sel)
-                    ]
-
-                if df_en_ruta_sup.empty:
-                    st.info(f"No hay entregas pendientes EN_RUTA para {domi_sup_sel}.")
-                else:
-                    grupos_domi = df_en_ruta_sup.groupby("domiciliario", dropna=False)
-                    for domi_nom, df_grp in grupos_domi:
-                        st.caption(f"**{domi_nom or 'Sin asignar'}** ({len(df_grp)} pendientes)")
-                        cols_vis = [c for c in ["numero_factura", "cliente", "direccion", "valor_total", "metodo_pago", "jornada"] if c in df_grp.columns]
-                        st.dataframe(
-                            df_grp[cols_vis].rename(columns={"numero_factura": "Factura", "cliente": "Cliente", "direccion": "Dirección", "valor_total": "Valor", "metodo_pago": "Medio Pago", "jornada": "Jornada"}),
-                            use_container_width=True,
-                            hide_index=True,
-                            height=min(240, 42 + 35 * len(df_grp)),
-                        )
-            else:
-                st.info("No hay pedidos EN_RUTA en este momento.")
-        else:
-            st.info("Sin datos de pedidos disponibles.")
-
-        # 2. Movimientos / Entregas filtrados por domiciliario y nombre_responsable
-        st.markdown("**Entregas y movimientos de ruta (`Bitacora_Movimientos`)**")
-        if bitacora_rutas:
-            df_br = pd.DataFrame(bitacora_rutas)
-            if "estacion" in df_br.columns:
-                df_br_dom = df_br[df_br["estacion"].astype(str).str.lower().isin(["domiciliario", "ruta"])].copy()
-                if df_br_dom.empty:
-                    df_br_dom = df_br.copy()
-            else:
-                df_br_dom = df_br.copy()
-
+    if not df_ped_sup.empty:
+        df_en_ruta_sup = df_ped_sup[df_ped_sup["estado"].astype(str).str.upper().str.strip() == "EN_RUTA"].copy()
+        if not df_en_ruta_sup.empty:
             if domi_sup_sel != "Todos":
                 aliases_sel = {a.upper() for a in obtener_aliases_domiciliario(domi_sup_sel)}
                 aliases_sel.add(domi_sup_sel.strip().upper())
-                mask_d = (
-                    df_br_dom.get("nombre_responsable", pd.Series("", index=df_br_dom.index)).astype(str).str.strip().str.upper().isin(aliases_sel)
-                    | df_br_dom.get("detalle", pd.Series("", index=df_br_dom.index)).astype(str).str.upper().str.contains(domi_sup_sel.strip().upper(), na=False)
-                )
-                df_br_dom = df_br_dom[mask_d]
+                df_en_ruta_sup = df_en_ruta_sup[
+                    df_en_ruta_sup["domiciliario"].astype(str).str.strip().str.upper().isin(aliases_sel)
+                ]
 
-            if resp_sup_sel != "Todos" and "nombre_responsable" in df_br_dom.columns:
-                df_br_dom = df_br_dom[df_br_dom["nombre_responsable"].astype(str).str.strip() == resp_sup_sel]
-
-            if df_br_dom.empty:
-                st.info("No hay movimientos para el filtro seleccionado.")
+            if df_en_ruta_sup.empty:
+                st.info(f"No hay entregas pendientes EN_RUTA para {domi_sup_sel}.")
             else:
-                st.dataframe(df_br_dom.iloc[::-1], use_container_width=True, hide_index=True, height=240)
+                grupos_domi = df_en_ruta_sup.groupby("domiciliario", dropna=False)
+                for domi_nom, df_grp in grupos_domi:
+                    st.caption(f"**{domi_nom or 'Sin asignar'}** ({len(df_grp)} pendientes)")
+                    cols_vis = [c for c in ["numero_factura", "cliente", "direccion", "valor_total", "metodo_pago", "jornada"] if c in df_grp.columns]
+                    st.dataframe(
+                        df_grp[cols_vis].rename(columns={"numero_factura": "Factura", "cliente": "Cliente", "direccion": "Dirección", "valor_total": "Valor", "metodo_pago": "Medio Pago", "jornada": "Jornada"}),
+                        use_container_width=True,
+                        hide_index=True,
+                        height=min(240, 42 + 35 * len(df_grp)),
+                    )
         else:
-            st.info("Aún no hay movimientos registrados en `Bitacora_Movimientos`.")
+            st.info("No hay pedidos EN_RUTA en este momento.")
+    else:
+        st.info("Sin datos de pedidos disponibles.")
 
-        # 3. Compras Externas / Gastos filtrables
-        st.markdown("**Compras Externas / Gastos registrados (`Gastos_Domicilios`)**")
-        gastos_sup = leer_gastos_domicilios_sheets()
-        if gastos_sup:
-            df_gs = pd.DataFrame(gastos_sup)
-            if domi_sup_sel != "Todos":
-                aliases_sel = {a.upper() for a in obtener_aliases_domiciliario(domi_sup_sel)}
-                aliases_sel.add(domi_sup_sel.strip().upper())
-                mask_g = (
-                    df_gs.get("domiciliario", pd.Series("", index=df_gs.index)).astype(str).str.strip().str.upper().isin(aliases_sel)
-                    | df_gs.get("nombre_responsable", pd.Series("", index=df_gs.index)).astype(str).str.strip().str.upper().isin(aliases_sel)
-                )
-                df_gs = df_gs[mask_g]
-            if resp_sup_sel != "Todos" and "nombre_responsable" in df_gs.columns:
-                df_gs = df_gs[df_gs["nombre_responsable"].astype(str).str.strip() == resp_sup_sel]
-            if df_gs.empty:
-                st.info("No hay compras externas para el filtro seleccionado.")
-            else:
-                st.dataframe(df_gs.iloc[::-1], use_container_width=True, hide_index=True, height=220)
+    st.markdown("**Compras Externas / Gastos registrados (`Gastos_Domicilios`)**")
+    gastos_sup = leer_gastos_domicilios_sheets()
+    if gastos_sup:
+        df_gs = pd.DataFrame(gastos_sup)
+        if domi_sup_sel != "Todos":
+            aliases_sel = {a.upper() for a in obtener_aliases_domiciliario(domi_sup_sel)}
+            aliases_sel.add(domi_sup_sel.strip().upper())
+            mask_g = (
+                df_gs.get("domiciliario", pd.Series("", index=df_gs.index)).astype(str).str.strip().str.upper().isin(aliases_sel)
+                | df_gs.get("nombre_responsable", pd.Series("", index=df_gs.index)).astype(str).str.strip().str.upper().isin(aliases_sel)
+            )
+            df_gs = df_gs[mask_g]
+        if df_gs.empty:
+            st.info("No hay compras externas para el filtro seleccionado.")
         else:
-            st.info("Aún no hay compras externas registradas.")
+            st.dataframe(df_gs.iloc[::-1], use_container_width=True, hide_index=True, height=220)
+    else:
+        st.info("Aún no hay compras externas registradas.")
 def normalizar_clave_estacion(clave: str) -> str:
     val = (clave or "").strip().upper()
     alias = {
