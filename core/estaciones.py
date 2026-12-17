@@ -1662,6 +1662,8 @@ def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) 
     from core.supervisor_dashboard import (
         cargar_pedidos_unificados_supervisor,
         _render_analitica_domiciliarios_supervisor,
+        _render_carga_pool_facturas_supervisor,
+        _render_seguimiento_vivo_domiciliarios_supervisor,
     )
     df_ped_sup = cargar_pedidos_unificados_supervisor()
     if not df_ped_sup.empty and jornada_sup_f in ("AM", "PM"):
@@ -1752,7 +1754,13 @@ def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) 
             pass
 
     st.divider()
+    _render_carga_pool_facturas_supervisor()
+
+    st.divider()
     _render_analitica_domiciliarios_supervisor(jornada_sup_f, domi_filtro=domi_sup_f, mostrar_tarjetas=False)
+
+    st.divider()
+    _render_seguimiento_vivo_domiciliarios_supervisor(jornada_sup_f, domi_filtro=domi_sup_f)
 
     st.divider()
     tab_adm, tab_bit, tab_rutas = st.tabs([

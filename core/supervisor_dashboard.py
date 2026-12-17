@@ -632,6 +632,7 @@ def render_tablero_supervisor():
 
     _render_estados_operativos_supervisor(jornada_sel)
     _render_analitica_domiciliarios_supervisor(jornada_sel, domi_filtro=domi_sel_tab)
+    _render_seguimiento_vivo_domiciliarios_supervisor(jornada_sel, domi_filtro=domi_sel_tab)
 
     tab_est, tab_mov, tab_alertas = st.tabs(["Estaciones Operativas", "Detalle de Movimientos", "Control y Excepciones"])
 
@@ -997,3 +998,237 @@ def _render_analitica_domiciliarios_supervisor(
         _tabla_ejecutiva_html(df_domis_res, cols_domi, fmt_domi, total_row=total_row_domi),
         unsafe_allow_html=True,
     )
+
+
+def _render_carga_pool_facturas_supervisor() -> None:
+    """Permite al supervisor cargar facturas desde Excel o individualmente al pool general (POR_TOMAR)."""
+    import re
+    from datetime import datetime
+
+    st.markdown("#### Carga General de Facturas al Pool (Sin pre-asignar domiciliario)")
+    st.caption("Carga facturas del turno desde Excel o de forma individual en estado POR_TOMAR / DISPONIBLE / FACTURADO para que cada domiciliario tome las físicas que va a entregar.")
+
+    usuario_sup = str(st.session_state.get("usuario_actual") or st.session_state.get("usuario_activo") or "admin_norma").strip()
+    resp_sup = str(st.session_state.get("nombre_responsable") or usuario_sup).strip()
+
+    c_p1, c_p2 = st.columns(2)
+    with c_p1:
+        jor_pool = st.selectbox("Jornada del pool", ["AM", "PM"], index=0, key="sup_pool_jornada")
+    with c_p2:
+        est_pool = st.selectbox("Estado inicial", ["POR_TOMAR", "DISPONIBLE", "FACTURADO"], index=0, key="sup_pool_estado")
+
+    tab_xl, tab_ind = st.tabs(["Pegar desde Excel (Múltiples)", "Carga Rápida Individual"])
+
+    def _guardar_en_pool(items: list[tuple[str, float]]) -> int:
+        ahora_p = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        db_main = Path("data/nextura_control.db")
+        conn_p = sqlite3.connect(db_main)
+        cargadas = 0
+        try:
+            for fac_p, val_p in items:
+                fac_clean = str(fac_p or "").strip().upper()
+                if not fac_clean:
+                    continue
+                ex = conn_p.execute("SELECT estado FROM pedidos WHERE numero_factura = ?", (fac_clean,)).fetchone()
+                if ex:
+                    if str(ex[0] or "").upper() not in ("ENTREGADO", "EN_RUTA"):
+                        if val_p > 0:
+                            conn_p.execute(
+                                "UPDATE pedidos SET estado = ?, jornada = ?, valor_total = ?, domiciliario = '' WHERE numero_factura = ?",
+                                (est_pool, jor_pool, float(val_p), fac_clean),
+                            )
+                        else:
+                            conn_p.execute(
+                                "UPDATE pedidos SET estado = ?, jornada = ?, domiciliario = '' WHERE numero_factura = ?",
+                                (est_pool, jor_pool, fac_clean),
+                            )
+                else:
+                    conn_p.execute(
+                        """INSERT INTO pedidos (
+                            numero_factura, cliente, direccion, telefono, estado, oleada,
+                            domiciliario, jornada, fecha_creacion, usuario_creacion,
+                            total_unidades, valor_total, metodo_pago
+                        ) VALUES (?, 'Por asignar', '', '', ?, ?, '', ?, ?, ?, 1, ?, 'Efectivo')""",
+                        (fac_clean, est_pool, jor_pool, jor_pool, ahora_p, usuario_sup, float(val_p)),
+                    )
+                try:
+                    sheets_sync.sincronizar_factura_a_sheets(
+                        numero_factura=fac_clean,
+                        cliente="Por asignar",
+                        despacho=jor_pool,
+                        domiciliario="",
+                        total_unidades=1,
+                        valor_total=float(val_p),
+                        metodo_pago="Efectivo",
+                        estado=est_pool,
+                        usuario=usuario_sup,
+                        jornada=jor_pool,
+                        responsable=resp_sup,
+                    )
+                    sheets_sync.registrar_bitacora_movimiento(
+                        factura=fac_clean,
+                        estacion="supervisor",
+                        accion="CARGA_POOL_SUPERVISOR",
+                        detalle=f"Jornada {jor_pool} | Estado {est_pool} | Valor ${val_p:,.0f}",
+                        usuario=usuario_sup,
+                        nombre_responsable=resp_sup,
+                    )
+                except Exception:
+                    pass
+                cargadas += 1
+            conn_p.commit()
+        finally:
+            conn_p.close()
+        try:
+            st.cache_data.clear()
+        except Exception:
+            pass
+        return cargadas
+
+    with tab_xl:
+        txt_xl = st.text_area(
+            "Pega facturas desde Excel (N.° de Factura o Factura + Valor)",
+            placeholder="FE 28054\t145000\nFE 28055\t89000\nFE 28056",
+            height=110,
+            key="sup_pool_excel_txt",
+        )
+        if st.button("Cargar Lista al Pool", key="sup_btn_pool_xl", type="primary", use_container_width=True):
+            lineas = [ln.strip() for ln in (txt_xl or "").splitlines() if ln.strip()]
+            items_xl = []
+            for ln in lineas:
+                partes = re.split(r"[\t,;]+|\s{2,}", ln)
+                if len(partes) == 1 and " " in ln:
+                    tokens = ln.rsplit(" ", 1)
+                    num_cand = re.sub(r"[^\d.]", "", tokens[1])
+                    if num_cand and len(num_cand) >= 3:
+                        partes = tokens
+                fac_x = str(partes[0]).strip().upper()
+                val_x = 0.0
+                if len(partes) > 1:
+                    vc = re.sub(r"[^\d.]", "", str(partes[1]).replace(",", ""))
+                    try:
+                        val_x = float(vc) if vc else 0.0
+                    except Exception:
+                        val_x = 0.0
+                if fac_x:
+                    items_xl.append((fac_x, val_x))
+            if not items_xl:
+                st.warning("Pega al menos un N.° de Factura.")
+            else:
+                n_ok = _guardar_en_pool(items_xl)
+                st.success(f"{n_ok} factura(s) cargada(s) al pool en estado {est_pool} ({jor_pool}).")
+                st.rerun()
+
+    with tab_ind:
+        ci1, ci2, ci3 = st.columns([1.5, 1, 1], vertical_alignment="bottom")
+        with ci1:
+            fac_ind = st.text_input("N.° de Factura *", placeholder="Ej: FE 28054", key="sup_pool_ind_fac")
+        with ci2:
+            val_ind = st.number_input("Valor ($) opcional", min_value=0.0, step=1000.0, format="%.0f", key="sup_pool_ind_val")
+        with ci3:
+            if st.button("Agregar Factura", key="sup_btn_pool_ind", type="primary", use_container_width=True):
+                if not fac_ind.strip():
+                    st.warning("Ingresa el N.° de Factura.")
+                else:
+                    _guardar_en_pool([(fac_ind.strip().upper(), float(val_ind))])
+                    st.success(f"Factura {fac_ind.strip().upper()} agregada al pool ({est_pool}).")
+                    st.rerun()
+
+
+def _render_seguimiento_vivo_domiciliarios_supervisor(
+    jornada_sel: str = "Todas",
+    domi_filtro: str = "Todos",
+) -> None:
+    """Seguimiento en vivo de qué lleva cada domiciliario y qué facturas siguen por tomar."""
+    st.markdown("#### Seguimiento en Vivo: Qué Lleva Cada Domiciliario y Pool Pendiente")
+
+    usuarios_map = _construir_mapa_domis_usuarios()
+    perfiles_domi = sheets_sync.obtener_domiciliarios_activos_sheets()
+    df_ped = cargar_pedidos_unificados_supervisor()
+
+    if not df_ped.empty and jornada_sel in ("AM", "PM") and "jornada" in df_ped.columns:
+        df_ped = df_ped[df_ped["jornada"].apply(_normalizar_jornada_limpia) == jornada_sel]
+
+    # Cruzar con Bitacora_Movimientos (estacion="domiciliario")
+    bitacora = []
+    resp_por_fac = {}
+    try:
+        bitacora = sheets_sync.leer_bitacora_movimientos_sheets()
+        for b in bitacora:
+            est_b = str(b.get("estacion") or "").strip().lower()
+            acc_b = str(b.get("accion") or "").strip().upper()
+            if est_b == "domiciliario" or acc_b in ("CARGA_EXCEL_RUTA", "CARGA_BOLSA_RUTA", "ENTREGA_PEDIDO", "DEVOLUCION_NOVEDAD_RUTA", "NOVEDAD_RUTA"):
+                fac_b = str(b.get("factura") or "").strip().upper()
+                resp_raw = str(b.get("nombre_responsable") or b.get("usuario") or "").strip()
+                if fac_b and resp_raw:
+                    norm_b = _normalizar_domi_sup(resp_raw, usuarios_map)
+                    if norm_b != "Sin asignar":
+                        resp_por_fac[fac_b] = norm_b
+    except Exception:
+        bitacora = []
+
+    if not df_ped.empty:
+        df_ped = df_ped.copy()
+        domi_col = df_ped.get("domiciliario", pd.Series("", index=df_ped.index)).apply(
+            lambda v: _normalizar_domi_sup(v, usuarios_map)
+        )
+        fac_col = df_ped.get("numero_factura", pd.Series("", index=df_ped.index)).astype(str).str.strip().str.upper()
+        df_ped["_domi_vivo"] = [
+            resp_por_fac.get(f, d) if resp_por_fac.get(f) else d
+            for f, d in zip(fac_col, domi_col)
+        ]
+        df_ped["_estado_up"] = df_ped.get("estado", pd.Series("", index=df_ped.index)).apply(_normalizar_estado_pedido)
+        df_ped["_val"] = pd.to_numeric(df_ped.get("valor_total", 0.0), errors="coerce").fillna(0.0)
+        df_ped["_abono"] = pd.to_numeric(df_ped.get("valor_abonado", 0.0), errors="coerce").fillna(0.0)
+        df_ped["_saldo"] = pd.to_numeric(df_ped.get("saldo_pendiente", 0.0), errors="coerce").fillna(0.0)
+    else:
+        df_ped = pd.DataFrame(columns=["numero_factura", "cliente", "_domi_vivo", "_estado_up", "metodo_pago", "_val", "_abono", "_saldo", "jornada"])
+
+    # 1. Facturas pendientes por tomar / sin asignar
+    mask_pool = (df_ped["_domi_vivo"] == "Sin asignar") | (df_ped["_estado_up"].isin(["POR_TOMAR", "DISPONIBLE", "FACTURADO"]) & (df_ped["_domi_vivo"] == "Sin asignar"))
+    df_pool = df_ped[mask_pool].copy()
+    with st.expander(f"Facturas en Pool sin tomar ({len(df_pool)} · ${float(df_pool['_val'].sum()) if not df_pool.empty else 0:,.0f})", expanded=False):
+        if df_pool.empty:
+            st.caption("Todas las facturas cargadas ya han sido tomadas por los domiciliarios.")
+        else:
+            st.dataframe(
+                df_pool[["numero_factura", "_estado_up", "_val", "jornada"]].rename(
+                    columns={"numero_factura": "Factura", "_estado_up": "Estado", "_val": "Valor", "jornada": "Jornada"}
+                ),
+                use_container_width=True,
+                hide_index=True,
+                height=min(240, 42 + 35 * len(df_pool)),
+            )
+
+    # 2. Qué lleva cada domiciliario
+    perfiles_vis = [p for p in perfiles_domi if domi_filtro == "Todos" or p == domi_filtro]
+    for perfil in perfiles_vis:
+        sub = df_ped[df_ped["_domi_vivo"] == perfil]
+        n_tot = len(sub)
+        n_ruta = int((sub["_estado_up"] == "EN_RUTA").sum()) if not sub.empty else 0
+        n_ent = int((sub["_estado_up"] == "ENTREGADO").sum()) if not sub.empty else 0
+        n_dev = int((sub["_estado_up"] == "DEVUELTO").sum()) if not sub.empty else 0
+        sal_tot = float(sub["_saldo"].sum()) if not sub.empty else 0.0
+
+        with st.expander(
+            f"{perfil} · Lleva {n_tot} facturas (En ruta: {n_ruta} | Entregadas: {n_ent} | Devueltas: {n_dev} | Saldo Abonos: ${sal_tot:,.0f})",
+            expanded=(domi_filtro != "Todos"),
+        ):
+            if sub.empty:
+                st.caption(f"{perfil} aún no ha tomado facturas en el filtro actual.")
+            else:
+                cols_s = ["numero_factura", "_estado_up", "_val", "metodo_pago", "_abono", "_saldo", "jornada"]
+                st.dataframe(
+                    sub[cols_s].rename(columns={
+                        "numero_factura": "Factura",
+                        "_estado_up": "Estado",
+                        "_val": "Valor Total",
+                        "metodo_pago": "Medio Pago",
+                        "_abono": "Abonado",
+                        "_saldo": "Saldo Pend.",
+                        "jornada": "Jornada",
+                    }),
+                    use_container_width=True,
+                    hide_index=True,
+                    height=min(240, 42 + 35 * len(sub)),
+                )
