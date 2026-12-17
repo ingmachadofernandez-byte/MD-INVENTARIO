@@ -64,39 +64,70 @@ st.markdown(
             -webkit-user-select: text;
         }
 
+        /* Fondo corporativo claro y descansado */
+        .stApp, [data-testid="stAppViewContainer"] {
+            background-color: #F8FAFC;
+            color: #0B1C2D;
+        }
+
         /* Centrado elegante y respiro visual en escritorio y móvil */
         .block-container {
-            max-width: 980px;
-            padding-top: 1.8rem;
-            padding-bottom: 3.5rem;
+            max-width: 1040px;
+            padding-top: 1.4rem;
+            padding-bottom: 3rem;
             margin: 0 auto;
+        }
+
+        @media (max-width: 768px) {
+            .block-container {
+                padding-top: 0.9rem;
+                padding-left: 0.85rem;
+                padding-right: 0.85rem;
+            }
         }
 
         /* Tarjetas limpias para bloques operativos */
         div[data-testid="stVerticalBlockBorderWrapper"] {
-            border-radius: 14px;
-            border: 1px solid rgba(148, 163, 184, 0.22);
-            background: rgba(15, 23, 42, 0.45);
+            border-radius: 12px;
+            border: 1px solid #E2E8F0;
+            background: #FFFFFF;
             padding: 18px 20px;
-            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
-            margin-bottom: 1.2rem;
+            box-shadow: 0 2px 10px rgba(9, 41, 62, 0.05);
+            margin-bottom: 1rem;
+        }
+
+        /* Métricas limpias y legibles */
+        div[data-testid="stMetric"] {
+            background: #F8FAFC;
+            border: 1px solid #E2E8F0;
+            border-radius: 10px;
+            padding: 10px 14px;
+        }
+        div[data-testid="stMetric"] label {
+            color: #475569;
+            font-weight: 600;
+            font-size: 0.78rem;
+        }
+        div[data-testid="stMetricValue"] {
+            color: #0B1C2D;
+            font-weight: 700;
         }
 
         /* Botón principal con acento ejecutivo */
         .stButton > button[kind="primary"],
         div[data-testid="stFormSubmitButton"] > button[kind="primary"] {
-            background: linear-gradient(135deg, #1F6AFF 0%, #0EA5E9 100%);
+            background: #1F6AFF;
             color: #FFFFFF;
             border: none;
-            border-radius: 10px;
+            border-radius: 9px;
             font-weight: 600;
-            padding: 0.65rem 1.4rem;
-            transition: transform 0.12s ease, filter 0.12s ease;
+            padding: 0.6rem 1.3rem;
+            transition: background-color 0.15s ease, transform 0.12s ease;
         }
 
         .stButton > button[kind="primary"]:hover,
         div[data-testid="stFormSubmitButton"] > button[kind="primary"]:hover {
-            filter: brightness(1.08);
+            background: #09293E;
             transform: translateY(-1px);
         }
 
@@ -104,17 +135,19 @@ st.markdown(
         div[data-baseweb="input"] > div,
         div[data-baseweb="select"] > div {
             border-radius: 9px;
+            border-color: #CBD5E1;
+            background-color: #FFFFFF;
         }
 
         /* Badge visual para estación activa */
         .station-badge {
             display: inline-block;
-            background: rgba(31, 106, 255, 0.18);
-            color: #38BDF8;
-            border: 1px solid rgba(56, 189, 248, 0.35);
+            background: rgba(31, 106, 255, 0.09);
+            color: #09293E;
+            border: 1px solid rgba(31, 106, 255, 0.28);
             border-radius: 6px;
             padding: 2px 10px;
-            font-size: 0.85rem;
+            font-size: 0.84rem;
             font-weight: 600;
         }
     </style>

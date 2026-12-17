@@ -1552,18 +1552,21 @@ def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) 
         """
         <style>
         .nx-kpi {
+            background: #F8FAFC;
+            border: 1px solid #E2E8F0;
+            border-top: 3px solid #09293E;
+            border-radius: 10px;
             padding: 12px 14px;
-            border-bottom: 2px solid #E2E8F0;
-            margin-bottom: 8px;
+            margin-bottom: 10px;
         }
         .nx-kpi.primary {
-            border-bottom-color: #09293E;
+            border-top-color: #09293E;
         }
         .nx-kpi.blue {
-            border-bottom-color: #1F6AFF;
+            border-top-color: #1F6AFF;
         }
         .nx-kpi.mint {
-            border-bottom-color: #2FD1A2;
+            border-top-color: #2FD1A2;
         }
         .nx-kpi-lbl {
             font-size: 0.78rem;

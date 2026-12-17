@@ -327,8 +327,8 @@ def _tabla_ejecutiva_html(df: pd.DataFrame, cols: list[str], fmt_map: dict[str, 
         trs.append(f"<tr>{''.join(t_tds)}</tr>")
 
     return (
-        "<div style='border:1px solid #E2E8F0;border-radius:8px;overflow:hidden;margin-top:8px;margin-bottom:6px;'>"
-        "<table style='width:100%;border-collapse:collapse;font-family:inherit;'>"
+        "<div style='border:1px solid #E2E8F0;border-radius:10px;overflow-x:auto;margin-top:8px;margin-bottom:8px;background:#FFFFFF;'>"
+        "<table style='width:100%;border-collapse:collapse;font-family:inherit;white-space:nowrap;'>"
         f"<thead><tr style='background:#09293E;color:#FFFFFF;'>{ths}</tr></thead>"
         f"<tbody>{''.join(trs)}</tbody>"
         "</table></div>"
