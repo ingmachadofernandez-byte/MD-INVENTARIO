@@ -946,6 +946,19 @@ def _render_carga_pool_facturas_supervisor() -> None:
       </style>""",
       unsafe_allow_html=True,
   )
+  st.markdown(
+      """<style>
+      div[data-testid="stTextArea"] textarea {
+          background-color: #FFFFFF !important;
+          color: #0F172A !important;
+          border: 1.5px solid #94A3B8 !important;
+          border-radius: 8px !important;
+          font-size: 0.95rem !important;
+          min-height: 120px !important;
+      }
+      </style>""",
+      unsafe_allow_html=True,
+  )
   tab_xl, tab_file, tab_ind = st.tabs(["Pegar desde Excel (Múltiples)", "Subir Archivo Excel", "Carga Rápida Individual"])
 
   with tab_file:
