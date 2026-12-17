@@ -335,342 +335,220 @@ def _tabla_ejecutiva_html(df: pd.DataFrame, cols: list[str], fmt_map: dict[str, 
     )
 
 
-def render_tablero_supervisor():
-    UBICACIONES_AUTORIZADAS = ["EST-1", "EST 2", "EST-3", "EST 4", "BOD 1", "BOD 2", "CASA DULFAI"]
-    ESTANTERIAS_AUTORIZADAS = {"EST-1", "EST 2", "EST-3", "EST 4"}
+def calcular_metricas_turno_supervisor(
+    jornada_sel: str = "Todas",
+    estado_sel: str = "Todos",
+    domi_sel: str = "Todos",
+) -> dict:
+    """Calcula los 4 KPIs operativos de domicilios y cuadre de caja para Supervisión."""
+    usuarios_map = _construir_mapa_domis_usuarios()
+    df_ped = cargar_pedidos_unificados_supervisor()
 
+    if not df_ped.empty and jornada_sel in ("AM", "PM") and "jornada" in df_ped.columns:
+        df_ped = df_ped[df_ped["jornada"].apply(_normalizar_jornada_limpia) == jornada_sel]
+
+    resp_por_fac = {}
+    try:
+        for b in sheets_sync.leer_bitacora_movimientos_sheets():
+            acc = str(b.get("accion") or "").strip().upper()
+            if acc in ("CARGA_EXCEL_RUTA", "CARGA_BOLSA_RUTA", "ENTREGA_PEDIDO", "DEVOLUCION_NOVEDAD_RUTA", "NOVEDAD_RUTA"):
+                fac_b = str(b.get("factura") or "").strip().upper()
+                resp_raw = str(b.get("nombre_responsable") or b.get("usuario") or "").strip()
+                if fac_b and resp_raw:
+                    norm_b = _normalizar_domi_sup(resp_raw, usuarios_map)
+                    if norm_b != "Sin asignar":
+                        resp_por_fac[fac_b] = norm_b
+    except Exception:
+        pass
+
+    if not df_ped.empty:
+        df_ped = df_ped.copy()
+        domi_col = df_ped.get("domiciliario", pd.Series("", index=df_ped.index)).apply(
+            lambda v: _normalizar_domi_sup(v, usuarios_map)
+        )
+        fac_col = df_ped.get("numero_factura", pd.Series("", index=df_ped.index)).astype(str).str.strip().str.upper()
+        df_ped["_domi_std"] = [resp_por_fac.get(f, d) if resp_por_fac.get(f) else d for f, d in zip(fac_col, domi_col)]
+        df_ped["_estado_up"] = df_ped.get("estado", pd.Series("", index=df_ped.index)).apply(_normalizar_estado_pedido)
+        df_ped["_mp_up"] = df_ped.get("metodo_pago", pd.Series("", index=df_ped.index)).astype(str).str.strip().str.upper()
+        df_ped["_val"] = pd.to_numeric(df_ped.get("valor_total", 0.0), errors="coerce").fillna(0.0)
+        df_ped["_abono"] = pd.to_numeric(df_ped.get("valor_abonado", 0.0), errors="coerce").fillna(0.0)
+        df_ped["_saldo"] = pd.to_numeric(df_ped.get("saldo_pendiente", 0.0), errors="coerce").fillna(0.0)
+
+        if domi_sel and domi_sel != "Todos":
+            df_ped = df_ped[df_ped["_domi_std"] == domi_sel]
+        if estado_sel and estado_sel != "Todos":
+            df_ped = df_ped[df_ped["_estado_up"] == estado_sel]
+    else:
+        df_ped = pd.DataFrame(columns=["_domi_std", "_estado_up", "_mp_up", "_val", "_abono", "_saldo"])
+
+    cargadas = int(len(df_ped))
+    tomadas = int((df_ped["_domi_std"] != "Sin asignar").sum()) if not df_ped.empty else 0
+    sin_tomar = max(0, cargadas - tomadas)
+    entregadas = int((df_ped["_estado_up"] == "ENTREGADO").sum()) if not df_ped.empty else 0
+
+    efectivo_bruto = 0.0
+    nequi = 0.0
+    datafono = 0.0
+    ya_pagado = 0.0
+    saldo_pend = 0.0
+
+    if not df_ped.empty:
+        ent_df = df_ped[df_ped["_estado_up"] == "ENTREGADO"]
+        for _, er in ent_df.iterrows():
+            mp_up = str(er.get("_mp_up") or "").upper()
+            val_tot = float(er.get("_val") or 0.0)
+            ab_val = float(er.get("_abono") or 0.0)
+            sal_val = float(er.get("_saldo") or 0.0)
+            if "ABONO" in mp_up:
+                rec_m = ab_val if ab_val > 0 else max(0.0, val_tot - sal_val)
+                saldo_pend += sal_val
+                if "NEQUI" in mp_up or "TRANSF" in mp_up:
+                    nequi += rec_m
+                elif "DATAFONO" in mp_up or "DATÁFONO" in mp_up:
+                    datafono += rec_m
+                else:
+                    efectivo_bruto += rec_m
+            elif "EFECTIVO" in mp_up:
+                efectivo_bruto += val_tot
+            elif any(k in mp_up for k in ("NEQUI", "TRANSFER", "DAVIPLATA", "BANCOLOMBIA")):
+                nequi += val_tot
+            elif "YA PAGADO" in mp_up or "ANTICIPADO" in mp_up:
+                ya_pagado += val_tot
+            elif "DATAFONO" in mp_up or "DATÁFONO" in mp_up:
+                datafono += val_tot
+            else:
+                efectivo_bruto += val_tot
+
+    df_gastos = pd.DataFrame()
+    try:
+        recs_g = sheets_sync.leer_gastos_domicilios_sheets()
+        if recs_g:
+            df_gastos = pd.DataFrame(recs_g)
+    except Exception:
+        df_gastos = pd.DataFrame()
+
+    if df_gastos.empty:
+        db_main = Path("data/nextura_control.db")
+        if db_main.exists():
+            try:
+                conn_g = sqlite3.connect(db_main)
+                df_gastos = pd.read_sql_query("SELECT * FROM gastos_domicilios", conn_g)
+                conn_g.close()
+            except Exception:
+                df_gastos = pd.DataFrame()
+
+    gastos_tot = 0.0
+    gastos_efec = 0.0
+    if not df_gastos.empty:
+        df_gastos = df_gastos.copy()
+        if jornada_sel in ("AM", "PM") and "jornada" in df_gastos.columns:
+            df_gastos = df_gastos[df_gastos["jornada"].apply(_normalizar_jornada_limpia) == jornada_sel]
+        col_resp_g = "nombre_responsable" if "nombre_responsable" in df_gastos.columns else "domiciliario"
+        df_gastos["_domi_g"] = df_gastos.get(col_resp_g, pd.Series("", index=df_gastos.index)).apply(
+            lambda v: _normalizar_domi_sup(v, usuarios_map)
+        )
+        if domi_sel and domi_sel != "Todos":
+            df_gastos = df_gastos[df_gastos["_domi_g"] == domi_sel]
+        df_gastos["_val_g"] = pd.to_numeric(df_gastos.get("valor", 0.0), errors="coerce").fillna(0.0)
+        df_gastos["_mp_g"] = df_gastos.get("medio_pago", pd.Series("EFECTIVO", index=df_gastos.index)).astype(str).str.strip().str.upper()
+        gastos_tot = float(df_gastos["_val_g"].sum())
+        gastos_efec = float(df_gastos[df_gastos["_mp_g"].str.contains("EFECTIVO", na=False)]["_val_g"].sum())
+
+    efectivo_neto = efectivo_bruto - gastos_efec
+    otros_medios = nequi + datafono + ya_pagado
+
+    return {
+        "cargadas": cargadas,
+        "tomadas": tomadas,
+        "sin_tomar": sin_tomar,
+        "entregadas": entregadas,
+        "efectivo_bruto": efectivo_bruto,
+        "efectivo_neto": efectivo_neto,
+        "nequi": nequi,
+        "datafono": datafono,
+        "ya_pagado": ya_pagado,
+        "otros_medios": otros_medios,
+        "saldo_pend": saldo_pend,
+        "gastos_tot": gastos_tot,
+        "gastos_efec": gastos_efec,
+    }
+
+
+def render_tablero_supervisor():
     st.markdown(
         """
         <style>
         .nx-sup-kpi {
-            background: #F8FAFC;
+            background: #FFFFFF;
             border: 1px solid #E2E8F0;
             border-top: 3px solid #09293E;
-            border-radius: 8px;
-            padding: 10px 12px;
+            border-radius: 10px;
+            padding: 12px 14px;
         }
-        .nx-sup-kpi.blue {
-            border-top-color: #1F6AFF;
-        }
-        .nx-sup-kpi.mint {
-            border-top-color: #2FD1A2;
-        }
-        .nx-sup-lbl {
-            font-size: 0.76rem;
-            color: #475569;
-            font-weight: 600;
-        }
-        .nx-sup-val {
-            font-size: 1.42rem;
-            font-weight: 700;
-            color: #0B1C2D;
-            line-height: 1.15;
-            margin-top: 2px;
-        }
-        .nx-sup-sub {
-            font-size: 0.73rem;
-            color: #64748B;
-            margin-top: 3px;
-        }
+        .nx-sup-kpi.blue { border-top-color: #1F6AFF; }
+        .nx-sup-kpi.mint { border-top-color: #2FD1A2; }
+        .nx-sup-lbl { font-size: 0.78rem; color: #475569; font-weight: 600; }
+        .nx-sup-val { font-size: 1.38rem; font-weight: 700; color: #0B1C2D; line-height: 1.2; margin-top: 4px; }
+        .nx-sup-sub { font-size: 0.74rem; color: #64748B; margin-top: 4px; }
         </style>
         """,
         unsafe_allow_html=True,
     )
 
-    st.markdown("## Resumen Gerencial de Operación y Control")
-    st.caption("Consolidado ejecutivo: ubicaciones autorizadas, comportamiento por jornada (AM / PM) y control.")
+    st.markdown("### Control Operativo de Domicilios y Caja")
+    st.caption("Seguimiento en vivo de facturas cargadas, entregas, abonos, compras externas y cuadre por domiciliario.")
 
-    df_inv = _cargar_inventario_df()
-    df_mov = _cargar_movimientos_df()
-
-    col_ubic_inv = (
-        next((c for c in df_inv.columns if any(k in c.lower() for k in ("ubic", "bodega", "zona", "area", "estacion"))), None)
-        if not df_inv.empty
-        else None
-    )
-
-    df_inv_auth = pd.DataFrame()
-    if not df_inv.empty and col_ubic_inv:
-        tmp_inv = df_inv.copy()
-        tmp_inv["_ubic_aut"] = tmp_inv[col_ubic_inv].apply(_normalizar_ubicacion_autorizada)
-        df_inv_auth = tmp_inv[tmp_inv["_ubic_aut"].notna()].copy()
-
-    # Filtros compactos: solo ubicaciones autorizadas
-    f1, f2, f3 = st.columns([1.1, 1.5, 1.2])
+    f1, f2, f3, f4 = st.columns([1, 1.1, 1.3, 1.1], vertical_alignment="bottom")
     with f1:
         jornada_sel = st.selectbox("Jornada", ["Todas", "AM", "PM"], index=0, key="sup_ger_jornada_v3")
-
-    opciones_filtro_ubic = ["Todas"] + UBICACIONES_AUTORIZADAS
     with f2:
-        ubic_sel = st.selectbox("Ubicación / Estación", opciones_filtro_ubic, index=0, key="sup_ger_ubic_v3")
+        estado_sel = st.selectbox("Estado", ["Todos", "POR_TOMAR", "EN_RUTA", "ENTREGADO", "DEVUELTO"], index=0, key="sup_ger_estado_v3")
     with f3:
         domis_opts_tab = ["Todos"] + sheets_sync.obtener_domiciliarios_activos_sheets()
         domi_sel_tab = st.selectbox("Domiciliario", domis_opts_tab, index=0, key="sup_ger_domi_v3")
+    with f4:
+        if st.button("🔄 Actualizar datos en vivo", key="sup_tab_refresh_live", type="primary", use_container_width=True):
+            try:
+                st.cache_data.clear()
+            except Exception:
+                pass
+            st.rerun()
 
-    df_inv_f = df_inv_auth.copy()
-    if not df_inv_f.empty and ubic_sel != "Todas":
-        df_inv_f = df_inv_f[df_inv_f["_ubic_aut"] == ubic_sel]
+    m = calcular_metricas_turno_supervisor(jornada_sel, estado_sel, domi_sel_tab)
 
-    df_mov_f = df_mov.copy()
-    col_jornada = (
-        next((c for c in df_mov_f.columns if "jornada" in c.lower() or "turno" in c.lower()), None)
-        if not df_mov_f.empty
-        else None
-    )
-    if not df_mov_f.empty:
-        if col_jornada:
-            df_mov_f["_jornada_norm"] = df_mov_f[col_jornada].apply(_normalizar_jornada_limpia)
-        else:
-            df_mov_f["_jornada_norm"] = "Sin jornada"
-        if jornada_sel != "Todas":
-            df_mov_f = df_mov_f[df_mov_f["_jornada_norm"] == jornada_sel]
-
-    # Cálculo de inventario solo sobre ubicaciones autorizadas
-    valor_estanteria = 0.0
-    valor_bodega_ext = 0.0
-    und_estanteria = 0.0
-    und_bodega_ext = 0.0
-    df_inv_resumen = pd.DataFrame()
-
-    if not df_inv_f.empty:
-        col_cant = next((c for c in df_inv_f.columns if any(k in c.lower() for k in ("cant", "stock", "und", "exist"))), None)
-        col_val = next((c for c in df_inv_f.columns if any(k in c.lower() for k in ("venta", "precio", "valor", "total"))), None)
-
-        cant_s = _num(df_inv_f[col_cant]) if col_cant else pd.Series(1.0, index=df_inv_f.index)
-        if col_val:
-            val_s = _num(df_inv_f[col_val])
-            if "unit" in col_val.lower() or "precio" in col_val.lower():
-                monto_s = cant_s * val_s
-            else:
-                monto_s = val_s
-        else:
-            monto_s = cant_s
-
-        mask_est = df_inv_f["_ubic_aut"].isin(ESTANTERIAS_AUTORIZADAS)
-        valor_estanteria = float(monto_s[mask_est].sum())
-        valor_bodega_ext = float(monto_s[~mask_est].sum())
-        und_estanteria = float(cant_s[mask_est].sum())
-        und_bodega_ext = float(cant_s[~mask_est].sum())
-
-        temp_df = pd.DataFrame({
-            "Ubicacion": df_inv_f["_ubic_aut"],
-            "Unidades": cant_s,
-            "Valor": monto_s,
-        })
-        df_inv_resumen = temp_df.groupby("Ubicacion", as_index=False)[["Unidades", "Valor"]].sum()
-
-    valor_total_inv = valor_estanteria + valor_bodega_ext
-    und_total_inv = und_estanteria + und_bodega_ext
-    part_estanteria = (valor_estanteria / valor_total_inv * 100.0) if valor_total_inv > 0 else 0.0
-    part_bodega = (valor_bodega_ext / valor_total_inv * 100.0) if valor_total_inv > 0 else 0.0
-
-    # Cálculo de movimientos / jornadas
-    total_mov_monto = 0.0
-    total_mov_ops = len(df_mov_f) if not df_mov_f.empty else 0
-    df_jornada_res = pd.DataFrame({
-        "Jornada": ["AM", "PM"],
-        "Operaciones": [0, 0],
-        "Monto": [0.0, 0.0],
-    })
-    sin_jornada_ops = 0
-
-    if not df_mov_f.empty:
-        col_monto_mov = next(
-            (c for c in df_mov_f.columns if any(k in c.lower() for k in ("total", "monto", "venta", "valor", "subtotal", "importe"))),
-            None,
-        )
-        monto_mov_s = _num(df_mov_f[col_monto_mov]) if col_monto_mov else pd.Series(0.0, index=df_mov_f.index)
-        total_mov_monto = float(monto_mov_s.sum())
-
-        j_temp = pd.DataFrame({
-            "Jornada": df_mov_f["_jornada_norm"],
-            "Monto": monto_mov_s,
-            "Operaciones": 1,
-        })
-        sin_jornada_ops = int(j_temp[j_temp["Jornada"] == "Sin jornada"]["Operaciones"].sum())
-        j_grp = j_temp[j_temp["Jornada"].isin(["AM", "PM"])].groupby("Jornada", as_index=False).agg(
-            Operaciones=("Operaciones", "sum"),
-            Monto=("Monto", "sum"),
-        )
-        for _, r in j_grp.iterrows():
-            df_jornada_res.loc[df_jornada_res["Jornada"] == r["Jornada"], "Operaciones"] = int(r["Operaciones"])
-            df_jornada_res.loc[df_jornada_res["Jornada"] == r["Jornada"], "Monto"] = float(r["Monto"])
-
-    # Tabla y gráfico estrictamente con ubicaciones autorizadas
-    ubic_base = pd.DataFrame({
-        "Ubicacion": UBICACIONES_AUTORIZADAS,
-        "Unidades": [0.0] * len(UBICACIONES_AUTORIZADAS),
-        "Valor": [0.0] * len(UBICACIONES_AUTORIZADAS),
-    })
-    if not df_inv_resumen.empty:
-        mapa_u = dict(zip(df_inv_resumen["Ubicacion"], df_inv_resumen["Unidades"]))
-        mapa_v = dict(zip(df_inv_resumen["Ubicacion"], df_inv_resumen["Valor"]))
-        for idx_u, row_u in ubic_base.iterrows():
-            u_nom = row_u["Ubicacion"]
-            ubic_base.at[idx_u, "Unidades"] = float(mapa_u.get(u_nom, 0.0))
-            ubic_base.at[idx_u, "Valor"] = float(mapa_v.get(u_nom, 0.0))
-
-    if ubic_sel != "Todas":
-        ubic_mostrar = ubic_base[ubic_base["Ubicacion"] == ubic_sel].copy()
-    else:
-        ubic_mostrar = ubic_base.copy()
-
-    with f3:
-        st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
-        st.download_button(
-            label="Exportar Resumen CSV",
-            data=ubic_mostrar.to_csv(index=False).encode("utf-8"),
-            file_name="resumen_gerencial_nextura.csv",
-            mime="text/csv",
-            key="sup_ger_export_csv_v3",
-            use_container_width=True,
-        )
-
-    # 4 KPIs ejecutivos
     k1, k2, k3, k4 = st.columns(4)
     with k1:
         st.markdown(
-            f'<div class="nx-sup-kpi"><div class="nx-sup-lbl">Valor en Inventario</div>'
-            f'<div class="nx-sup-val">${valor_total_inv:,.0f}</div>'
-            f'<div class="nx-sup-sub">{und_total_inv:,.0f} und en ubic. autorizadas</div></div>',
+            f'<div class="nx-sup-kpi"><div class="nx-sup-lbl">Facturas cargadas / Tomadas</div>'
+            f'<div class="nx-sup-val">{m["cargadas"]} / {m["tomadas"]}</div>'
+            f'<div class="nx-sup-sub">Sin tomar: {m["sin_tomar"]} · Entregadas: {m["entregadas"]}</div></div>',
             unsafe_allow_html=True,
         )
     with k2:
         st.markdown(
-            f'<div class="nx-sup-kpi blue"><div class="nx-sup-lbl">Estantería vs. Bodega/Ext.</div>'
-            f'<div class="nx-sup-val">${valor_estanteria:,.0f}</div>'
-            f'<div class="nx-sup-sub">BOD 1/2 · Casa Dulfai: ${valor_bodega_ext:,.0f}</div></div>',
+            f'<div class="nx-sup-kpi mint"><div class="nx-sup-lbl">Efectivo neto a entregar</div>'
+            f'<div class="nx-sup-val">${m["efectivo_neto"]:,.0f}</div>'
+            f'<div class="nx-sup-sub">Recaudado: ${m["efectivo_bruto"]:,.0f} · Gastos Efec: -${m["gastos_efec"]:,.0f}</div></div>',
             unsafe_allow_html=True,
         )
     with k3:
-        nota_mov = f"{total_mov_ops} registros" + (f" ({sin_jornada_ops} sin jornada)" if sin_jornada_ops > 0 else "")
         st.markdown(
-            f'<div class="nx-sup-kpi mint"><div class="nx-sup-lbl">Volumen Movimientos</div>'
-            f'<div class="nx-sup-val">${total_mov_monto:,.0f}</div>'
-            f'<div class="nx-sup-sub">{nota_mov}</div></div>',
+            f'<div class="nx-sup-kpi blue"><div class="nx-sup-lbl">Nequi-Transf. / Datáfono / Ya pagado</div>'
+            f'<div class="nx-sup-val">${m["otros_medios"]:,.0f}</div>'
+            f'<div class="nx-sup-sub">Nequi: ${m["nequi"]:,.0f} · Dat: ${m["datafono"]:,.0f} · Pag: ${m["ya_pagado"]:,.0f}</div></div>',
             unsafe_allow_html=True,
         )
     with k4:
         st.markdown(
-            f'<div class="nx-sup-kpi"><div class="nx-sup-lbl">Participación Estantería</div>'
-            f'<div class="nx-sup-val">{part_estanteria:.1f}%</div>'
-            f'<div class="nx-sup-sub">Bodega / Externo: {part_bodega:.1f}%</div></div>',
+            f'<div class="nx-sup-kpi"><div class="nx-sup-lbl">Saldo pendiente / Compras externas</div>'
+            f'<div class="nx-sup-val">${m["saldo_pend"]:,.0f} / ${m["gastos_tot"]:,.0f}</div>'
+            f'<div class="nx-sup-sub">Saldo abonos: ${m["saldo_pend"]:,.0f} · Compras: ${m["gastos_tot"]:,.0f}</div></div>',
             unsafe_allow_html=True,
         )
 
     st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
-
-    # Dos columnas analíticas con gráficos horizontales y tablas ejecutivas estilizadas
-    g1, g2 = st.columns(2)
-
-    with g1:
-        st.markdown("#### Comportamiento por Jornada (AM / PM)")
-        max_j = max(float(df_jornada_res["Operaciones"].max()), float(df_jornada_res["Monto"].max()), 1.0)
-        chart_j = (
-            alt.Chart(df_jornada_res)
-            .mark_bar(cornerRadiusEnd=4, color="#1F6AFF", height=22)
-            .encode(
-                y=alt.Y("Jornada:N", sort=None, title=None, axis=alt.Axis(labelAngle=0)),
-                x=alt.X("Operaciones:Q", title="Operaciones", scale=alt.Scale(domain=[0, max_j * 1.15])),
-                tooltip=["Jornada:N", "Operaciones:Q", alt.Tooltip("Monto:Q", format=",.0f")],
-            )
-            .properties(height=115)
-            .configure_view(strokeWidth=0)
-        )
-        st.altair_chart(chart_j, use_container_width=True)
-
-        total_j_row = {
-            "Jornada": "Total AM / PM",
-            "Operaciones": int(df_jornada_res["Operaciones"].sum()),
-            "Monto": float(df_jornada_res["Monto"].sum()),
-        }
-        st.markdown(
-            _tabla_ejecutiva_html(
-                df_jornada_res,
-                ["Jornada", "Operaciones", "Monto"],
-                {"Jornada": "text", "Operaciones": "int", "Monto": "money"},
-                total_row=total_j_row,
-            ),
-            unsafe_allow_html=True,
-        )
-
-    with g2:
-        st.markdown("#### Distribución por Ubicación Autorizada")
-        ubic_plot = ubic_mostrar.sort_values("Unidades", ascending=False)
-        max_u = max(float(ubic_plot["Unidades"].max()), 1.0)
-        chart_u = (
-            alt.Chart(ubic_plot)
-            .mark_bar(cornerRadiusEnd=4, color="#09293E", height=16)
-            .encode(
-                y=alt.Y("Ubicacion:N", sort="-x", title=None, axis=alt.Axis(labelAngle=0)),
-                x=alt.X("Unidades:Q", title="Unidades", scale=alt.Scale(domain=[0, max_u * 1.15])),
-                tooltip=["Ubicacion:N", "Unidades:Q", alt.Tooltip("Valor:Q", format=",.0f")],
-            )
-            .properties(height=180)
-            .configure_view(strokeWidth=0)
-        )
-        st.altair_chart(chart_u, use_container_width=True)
-
-        ubic_tbl_df = ubic_plot.rename(columns={"Ubicacion": "Ubicación"})
-        total_u_row = {
-            "Ubicación": "Total Autorizadas",
-            "Unidades": float(ubic_tbl_df["Unidades"].sum()),
-            "Valor": float(ubic_tbl_df["Valor"].sum()),
-        }
-        st.markdown(
-            _tabla_ejecutiva_html(
-                ubic_tbl_df,
-                ["Ubicación", "Unidades", "Valor"],
-                {"Ubicación": "text", "Unidades": "int", "Valor": "money"},
-                total_row=total_u_row,
-            ),
-            unsafe_allow_html=True,
-        )
-
-    if "_render_analitica_financiera_supervisor" in globals():
-        _render_analitica_financiera_supervisor(df_mov_f, jornada_sel)
-
     _render_estados_operativos_supervisor(jornada_sel)
     _render_analitica_domiciliarios_supervisor(jornada_sel, domi_filtro=domi_sel_tab)
-    _render_seguimiento_vivo_domiciliarios_supervisor(jornada_sel, domi_filtro=domi_sel_tab)
-
-    tab_est, tab_mov, tab_alertas = st.tabs(["Estaciones Operativas", "Detalle de Movimientos", "Control y Excepciones"])
-
-    with tab_est:
-        estaciones_df = pd.DataFrame([
-            {"Ubicación / Módulo": "EST-1 · EST 2 · EST-3 · EST 4", "Tipo": "Estantería Autorizada", "Estado": "Operativa"},
-            {"Ubicación / Módulo": "BOD 1 · BOD 2", "Tipo": "Bodega Autorizada", "Estado": "Operativa"},
-            {"Ubicación / Módulo": "CASA DULFAI", "Tipo": "Ubicación Autorizada", "Estado": "Operativa"},
-            {"Ubicación / Módulo": "Facturación y Ruta", "Tipo": "Operación", "Estado": "Operativa"},
-        ])
-        st.markdown(
-            _tabla_ejecutiva_html(
-                estaciones_df,
-                ["Ubicación / Módulo", "Tipo", "Estado"],
-                {"Ubicación / Módulo": "text", "Tipo": "text", "Estado": "text"},
-            ),
-            unsafe_allow_html=True,
-        )
-
-    with tab_mov:
-        if not df_mov_f.empty:
-            st.dataframe(df_mov_f.tail(15), use_container_width=True, hide_index=True)
-        else:
-            st.caption("Sin movimientos registrados en el filtro actual.")
-
-    with tab_alertas:
-        alertas = []
-        if sin_jornada_ops > 0:
-            alertas.append(f"Hay {sin_jornada_ops} registros de movimiento sin jornada (AM/PM) asignada.")
-        if not ubic_mostrar.empty:
-            sin_stock = ubic_mostrar[ubic_mostrar["Unidades"] <= 0]["Ubicacion"].tolist()
-            if sin_stock:
-                alertas.append(f"Ubicaciones autorizadas en 0 unidades en el filtro actual: {', '.join(sin_stock)}.")
-        if not alertas:
-            st.success("Operación estable: sin novedades críticas en el filtro seleccionado.")
-        else:
-            for a in alertas:
-                st.warning(a)
 
 
 def _fmt_duracion_prom(segundos: float) -> str:

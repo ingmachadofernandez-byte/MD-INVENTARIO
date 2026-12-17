@@ -1619,12 +1619,14 @@ def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) 
         unsafe_allow_html=True,
     )
 
-    st.markdown("### Resumen Gerencial de Supervisión")
-    st.caption("Control ejecutivo de operación: ventas por jornada, desempeño por domiciliario, usuarios y trazabilidad.")
+    st.markdown("### Supervisión General · Control de Domicilios y Cuadre de Caja")
+    st.caption("Carga de facturas al pool, seguimiento en vivo por domiciliario y cuadre de caja consolidado.")
 
-    col_f_jor, col_f_dom, col_f_ref = st.columns([1, 1.4, 1], vertical_alignment="bottom")
+    col_f_jor, col_f_est, col_f_dom, col_f_ref = st.columns([1, 1.1, 1.3, 1.1], vertical_alignment="bottom")
     with col_f_jor:
         jornada_sup_f = st.selectbox("Jornada", ["Todas", "AM", "PM"], index=0, key="sup_main_jornada_f")
+    with col_f_est:
+        estado_sup_f = st.selectbox("Estado", ["Todos", "POR_TOMAR", "EN_RUTA", "ENTREGADO", "DEVUELTO"], index=0, key="sup_main_estado_f")
     with col_f_dom:
         domis_sup_opts = ["Todos"] + obtener_domiciliarios_activos_sheets()
         domi_sup_f = st.selectbox("Domiciliario", domis_sup_opts, index=0, key="sup_main_domi_f")
@@ -1636,34 +1638,9 @@ def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) 
                 pass
             st.rerun()
 
-    db_path = Path("data/nextura_control.db")
-    conn = None
-    try:
-        if db_path.exists():
-            conn = sqlite3.connect(db_path)
-    except Exception:
-        conn = None
-
-    def _safe_df(query: str, params=()) -> pd.DataFrame:
-        if conn is None:
-            return pd.DataFrame()
-        try:
-            return pd.read_sql_query(query, conn, params=params)
-        except Exception:
-            return pd.DataFrame()
-
-    def _safe_val(query: str, params=(), default=0.0):
-        if conn is None:
-            return default
-        try:
-            cur = conn.cursor()
-            row = cur.execute(query, params).fetchone()
-            return row[0] if row and row[0] is not None else default
-        except Exception:
-            return default
-
     from core.supervisor_dashboard import (
         cargar_pedidos_unificados_supervisor,
+        calcular_metricas_turno_supervisor,
         _render_analitica_domiciliarios_supervisor,
         _render_carga_pool_facturas_supervisor,
         _render_seguimiento_vivo_domiciliarios_supervisor,
@@ -1671,99 +1648,50 @@ def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) 
     df_ped_sup = cargar_pedidos_unificados_supervisor()
     if not df_ped_sup.empty and jornada_sup_f in ("AM", "PM"):
         df_ped_sup = df_ped_sup[df_ped_sup["jornada"].astype(str).str.strip().str.upper() == jornada_sup_f]
+    if not df_ped_sup.empty and estado_sup_f != "Todos":
+        df_ped_sup = df_ped_sup[df_ped_sup["estado"].astype(str).str.strip().str.upper() == estado_sup_f]
 
-    total_pedidos = int(len(df_ped_sup))
-    dev_aprob = int(_safe_val("SELECT COALESCE(SUM(cantidad), 0) FROM devoluciones WHERE UPPER(COALESCE(estado, '')) LIKE '%APROB%'", default=0))
-    dev_rech = int(_safe_val("SELECT COALESCE(SUM(cantidad), 0) FROM devoluciones WHERE UPPER(COALESCE(estado, '')) LIKE '%RECH%'", default=0))
-    empaques_reg = int(_safe_val("SELECT COUNT(*) FROM evidencias_empaque", default=0))
+    m_sup = calcular_metricas_turno_supervisor(jornada_sup_f, estado_sup_f, domi_sup_f)
 
-    venta_am = 0.0
-    venta_pm = 0.0
-    ped_am = 0
-    ped_pm = 0
-    df_det_j = pd.DataFrame(columns=["Fecha", "Jornada", "Facturas", "Venta"])
-    if not df_ped_sup.empty:
-        df_j_tmp = df_ped_sup.copy()
-        df_j_tmp["Fecha"] = df_j_tmp["fecha_creacion"].astype(str).str.slice(0, 10).replace("", "-")
-        df_j_tmp["Jornada"] = df_j_tmp["jornada"].astype(str).str.strip().str.upper()
-        venta_am = float(df_j_tmp[df_j_tmp["Jornada"] == "AM"]["valor_total"].sum())
-        venta_pm = float(df_j_tmp[df_j_tmp["Jornada"] == "PM"]["valor_total"].sum())
-        ped_am = int((df_j_tmp["Jornada"] == "AM").sum())
-        ped_pm = int((df_j_tmp["Jornada"] == "PM").sum())
-        df_det_j = (
-            df_j_tmp.groupby(["Fecha", "Jornada"], as_index=False)
-            .agg(Facturas=("numero_factura", "count"), Venta=("valor_total", "sum"))
-            .sort_values("Fecha", ascending=False)
-            .head(5)
-        )
-
-    venta_total = venta_am + venta_pm
-
-    # Fila 1: 3 KPIs claros y espaciados
-    k1, k2, k3 = st.columns(3)
+    # 4 KPIs operativos del turno
+    k1, k2, k3, k4 = st.columns(4)
     with k1:
         st.markdown(
-            f'<div class="nx-kpi primary"><div class="nx-kpi-lbl">Venta Consolidada</div>'
-            f'<div class="nx-kpi-num">${venta_total:,.0f}</div>'
-            f'<div class="nx-kpi-note">AM: ${venta_am:,.0f} · PM: ${venta_pm:,.0f}</div></div>',
+            f'<div class="nx-kpi primary"><div class="nx-kpi-lbl">Facturas cargadas / Tomadas</div>'
+            f'<div class="nx-kpi-num">{m_sup["cargadas"]} / {m_sup["tomadas"]}</div>'
+            f'<div class="nx-kpi-note">Sin tomar: {m_sup["sin_tomar"]} · Entregadas: {m_sup["entregadas"]}</div></div>',
             unsafe_allow_html=True,
         )
     with k2:
         st.markdown(
-            f'<div class="nx-kpi blue"><div class="nx-kpi-lbl">Pedidos / Facturas</div>'
-            f'<div class="nx-kpi-num">{total_pedidos}</div>'
-            f'<div class="nx-kpi-note">{ped_am} en AM · {ped_pm} en PM</div></div>',
+            f'<div class="nx-kpi mint"><div class="nx-kpi-lbl">Efectivo neto a entregar</div>'
+            f'<div class="nx-kpi-num">${m_sup["efectivo_neto"]:,.0f}</div>'
+            f'<div class="nx-kpi-note">Recaudado: ${m_sup["efectivo_bruto"]:,.0f} · Gastos Efec: -${m_sup["gastos_efec"]:,.0f}</div></div>',
             unsafe_allow_html=True,
         )
     with k3:
         st.markdown(
-            f'<div class="nx-kpi mint"><div class="nx-kpi-lbl">Control Operativo</div>'
-            f'<div class="nx-kpi-num">{empaques_reg} empaques</div>'
-            f'<div class="nx-kpi-note">Devoluciones: {dev_aprob} aprob. / {dev_rech} rech.</div></div>',
+            f'<div class="nx-kpi blue"><div class="nx-kpi-lbl">Nequi-Transf. / Datáfono / Ya pagado</div>'
+            f'<div class="nx-kpi-num">${m_sup["otros_medios"]:,.0f}</div>'
+            f'<div class="nx-kpi-note">Nequi: ${m_sup["nequi"]:,.0f} · Dat: ${m_sup["datafono"]:,.0f} · Pag: ${m_sup["ya_pagado"]:,.0f}</div></div>',
             unsafe_allow_html=True,
         )
-
-    # Fila 2: 2 columnas limpias y compactas (Jornadas vs Estados)
-    c_izq, c_der = st.columns(2)
-
-    with c_izq:
-        st.markdown('<div class="nx-sec-title">Venta por Jornada (AM vs. PM)</div>', unsafe_allow_html=True)
-        if not df_det_j.empty:
-            st.dataframe(df_det_j, use_container_width=True, hide_index=True, height=145)
-        else:
-            st.caption("Sin montos registrados por jornada en el período actual (AM: $0 · PM: $0).")
-
-    with c_der:
-        st.markdown('<div class="nx-sec-title">Pedidos por Estado Operativo</div>', unsafe_allow_html=True)
-        if not df_ped_sup.empty:
-            df_est = (
-                df_ped_sup.groupby("estado", as_index=False)
-                .agg(Pedidos=("numero_factura", "count"), Monto=("valor_total", "sum"))
-                .rename(columns={"estado": "Estado"})
-                .sort_values("Pedidos", ascending=False)
-            )
-        else:
-            df_est = pd.DataFrame({
-                "Estado": ["FACTURADO", "EN_RUTA", "ENTREGADO"],
-                "Pedidos": [0, 0, 0],
-                "Monto": [0.0, 0.0, 0.0],
-            })
-        st.dataframe(df_est, use_container_width=True, hide_index=True, height=145)
-
-    if conn is not None:
-        try:
-            conn.close()
-        except Exception:
-            pass
+    with k4:
+        st.markdown(
+            f'<div class="nx-kpi primary"><div class="nx-kpi-lbl">Saldo pendiente / Compras externas</div>'
+            f'<div class="nx-kpi-num">${m_sup["saldo_pend"]:,.0f} / ${m_sup["gastos_tot"]:,.0f}</div>'
+            f'<div class="nx-kpi-note">Saldo abonos: ${m_sup["saldo_pend"]:,.0f} · Compras: ${m_sup["gastos_tot"]:,.0f}</div></div>',
+            unsafe_allow_html=True,
+        )
 
     st.divider()
     _render_carga_pool_facturas_supervisor()
 
     st.divider()
-    _render_analitica_domiciliarios_supervisor(jornada_sup_f, domi_filtro=domi_sup_f, mostrar_tarjetas=False)
+    _render_seguimiento_vivo_domiciliarios_supervisor(jornada_sup_f, domi_filtro=domi_sup_f)
 
     st.divider()
-    _render_seguimiento_vivo_domiciliarios_supervisor(jornada_sup_f, domi_filtro=domi_sup_f)
+    _render_analitica_domiciliarios_supervisor(jornada_sup_f, domi_filtro=domi_sup_f, mostrar_tarjetas=False)
 
     st.divider()
     tab_bit, tab_rutas = st.tabs([
