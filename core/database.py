@@ -282,6 +282,31 @@ def init_db() -> None:
 
     cursor.execute("PRAGMA foreign_keys=ON")
 
+    for _col_def in (
+        "ALTER TABLE pedidos ADD COLUMN valor_abonado REAL DEFAULT 0.0",
+        "ALTER TABLE pedidos ADD COLUMN saldo_pendiente REAL DEFAULT 0.0",
+    ):
+        try:
+            cursor.execute(_col_def)
+        except Exception:
+            pass
+
+    cursor.execute(
+        """CREATE TABLE IF NOT EXISTS gastos_domicilios (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fecha_hora TEXT NOT NULL,
+            fecha_dia TEXT NOT NULL,
+            jornada TEXT NOT NULL,
+            domiciliario TEXT NOT NULL,
+            usuario TEXT,
+            nombre_responsable TEXT,
+            concepto TEXT NOT NULL,
+            valor REAL NOT NULL DEFAULT 0.0,
+            lugar_factura TEXT,
+            medio_pago TEXT DEFAULT 'Efectivo'
+        )"""
+    )
+
     # Ubicaciones operativas base
     cursor.executemany(
         "INSERT OR IGNORE INTO ubicaciones (codigo_qr, zona, pasillo, nivel, descripcion) VALUES (?, ?, ?, ?, ?)",
@@ -580,7 +605,14 @@ def obtener_pedidos_ruta(domiciliario: str, jornada: str, fecha_dia: str) -> pd.
         conn.close()
 
 
-def marcar_pedido_entregado_ruta(numero_factura: str, usuario_entrega: str = "") -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+def marcar_pedido_entregado_ruta(
+    numero_factura: str,
+    usuario_entrega: str = "",
+    valor_total: Optional[float] = None,
+    metodo_pago: Optional[str] = None,
+    valor_abonado: Optional[float] = None,
+    saldo_pendiente: Optional[float] = None,
+) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
     """Marca un pedido como ENTREGADO registrando fecha/hora real de entrega."""
     conn = get_connection()
     try:
@@ -607,14 +639,23 @@ def marcar_pedido_entregado_ruta(numero_factura: str, usuario_entrega: str = "")
                 except Exception:
                     pass
 
+        nuevo_val_tot = float(valor_total) if valor_total is not None else float(ped["valor_total"] or 0.0)
+        nuevo_mp = str(metodo_pago).strip() if metodo_pago else str(ped["metodo_pago"] or "Efectivo")
+        nuevo_abono = float(valor_abonado or 0.0)
+        nuevo_saldo = float(saldo_pendiente or 0.0)
+
         cur.execute(
             """UPDATE pedidos
                SET estado = 'ENTREGADO',
                    fecha_entrega = ?,
                    hora_entrega = ?,
-                   tiempo_entrega_min = COALESCE(?, tiempo_entrega_min)
+                   tiempo_entrega_min = COALESCE(?, tiempo_entrega_min),
+                   valor_total = ?,
+                   metodo_pago = ?,
+                   valor_abonado = ?,
+                   saldo_pendiente = ?
                WHERE numero_factura = ?""",
-            (ahora_str, hora_str, minutos, numero_factura),
+            (ahora_str, hora_str, minutos, nuevo_val_tot, nuevo_mp, nuevo_abono, nuevo_saldo, numero_factura),
         )
         cur.execute(
             """INSERT INTO movimientos (fecha_hora, usuario, tipo_movimiento, sku, ubicacion, lote, cantidad, detalle)

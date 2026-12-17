@@ -85,6 +85,19 @@ BITACORA_HEADERS = [
     "detalle",
 ]
 
+GASTOS_DOMICILIOS_HEADERS = [
+    "fecha_hora",
+    "fecha_dia",
+    "jornada",
+    "domiciliario",
+    "usuario",
+    "nombre_responsable",
+    "concepto",
+    "valor",
+    "lugar_factura",
+    "medio_pago",
+]
+
 
 def get_spreadsheet_client():
     """Obtiene el cliente autenticado de Google Sheets de forma desacoplada y segura."""
@@ -183,6 +196,8 @@ def sincronizar_factura_a_sheets(
     fecha_entrega: str = "",
     responsable: str = "",
     fecha_hora: str = "",
+    valor_abonado: float = 0.0,
+    saldo_pendiente: float = 0.0,
 ) -> Tuple[bool, str]:
     """Sincroniza o actualiza el registro de una factura con Google Sheets alineado por encabezados."""
     spreadsheet, err = get_spreadsheet_client()
@@ -218,7 +233,10 @@ def sincronizar_factura_a_sheets(
     try:
         ws = _obtener_o_crear_hoja(spreadsheet, "Facturas", FACTURAS_HEADERS)
         headers = ws.row_values(1) or list(FACTURAS_HEADERS)
-        extras_faltantes = [h for h in ("Responsable", "Fecha Actualización") if h not in headers]
+        extras_faltantes = [
+            h for h in ("Responsable", "Fecha Actualización", "Valor Abonado", "Saldo Pendiente")
+            if h not in headers
+        ]
         if extras_faltantes:
             headers = list(headers) + extras_faltantes
             end_hdr = gspread.utils.rowcol_to_a1(1, len(headers))
@@ -256,6 +274,8 @@ def sincronizar_factura_a_sheets(
             "Fecha Entrega": fecha_entrega,
             "Responsable": resp_actual,
             "Fecha Actualización": ahora_act,
+            "Valor Abonado": float(valor_abonado or 0.0),
+            "Saldo Pendiente": float(saldo_pendiente or 0.0),
         }
         fila = [valores_por_col.get(h, "") for h in headers]
 
@@ -914,6 +934,12 @@ def inicializar_estructura_sheets() -> Tuple[bool, str]:
             BITACORA_HEADERS,
             None,
         )
+        _asegurar_hoja_con_semilla(
+            spreadsheet,
+            "Gastos_Domicilios",
+            GASTOS_DOMICILIOS_HEADERS,
+            None,
+        )
         return True, "Estructura de Google Sheets verificada e inicializada."
     except Exception as e:
         return False, f"Error inicializando estructura en Google Sheets: {str(e)}"
@@ -1146,3 +1172,79 @@ def obtener_domiciliarios_activos_sheets() -> List[str]:
             vistos.add(base_nom.lower())
 
     return nombres
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def leer_gastos_domicilios_sheets() -> List[Dict[str, Any]]:
+    """Lee la pestaña Gastos_Domicilios desde Google Sheets con caché de 60 segundos."""
+    spreadsheet, err = get_spreadsheet_client()
+    if err or spreadsheet is None:
+        return []
+    try:
+        ws = spreadsheet.worksheet("Gastos_Domicilios")
+        registros = ws.get_all_records()
+        return [dict(r) for r in registros if any(str(v).strip() for v in r.values())]
+    except Exception:
+        return []
+
+
+def registrar_gasto_domicilio_sheets(
+    concepto: str,
+    valor: float,
+    lugar_factura: str = "",
+    medio_pago: str = "Efectivo",
+    jornada: str = "AM",
+    domiciliario: str = "",
+    usuario: str = "",
+    nombre_responsable: str = "",
+) -> Tuple[bool, str]:
+    """Registra una compra externa / gasto de caja en Gastos_Domicilios y Bitacora_Movimientos."""
+    conc = (concepto or "").strip()
+    val = float(valor or 0.0)
+    if not conc or val <= 0:
+        return False, "Concepto y valor mayor a 0 son obligatorios."
+
+    ahora_full = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ahora_dia = ahora_full[:10]
+    domi = (domiciliario or nombre_responsable or usuario or "").strip()
+    usr = (usuario or domi or "Sistema").strip()
+    resp = (nombre_responsable or domi or usr).strip()
+    lug = (lugar_factura or "").strip()
+    mp = (medio_pago or "Efectivo").strip()
+
+    # Guardar respaldo local en SQLite
+    try:
+        conn = get_connection()
+        conn.execute(
+            """INSERT INTO gastos_domicilios
+               (fecha_hora, fecha_dia, jornada, domiciliario, usuario, nombre_responsable, concepto, valor, lugar_factura, medio_pago)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (ahora_full, ahora_dia, jornada, domi, usr, resp, conc, val, lug, mp),
+        )
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+    spreadsheet, err = get_spreadsheet_client()
+    if err or spreadsheet is None:
+        return True, "Gasto guardado localmente (Sheets no disponible)."
+
+    try:
+        ws = _obtener_o_crear_hoja(spreadsheet, "Gastos_Domicilios", GASTOS_DOMICILIOS_HEADERS)
+        ws.append_row(
+            [ahora_full, ahora_dia, jornada, domi, usr, resp, conc, val, lug, mp],
+            value_input_option="USER_ENTERED",
+        )
+        registrar_bitacora_movimiento(
+            factura=lug or "GASTO-CAJA",
+            estacion="domiciliario",
+            accion="COMPRA_EXTERNA",
+            detalle=f"Jornada {jornada} | {conc} | ${val:,.0f} ({mp})" + (f" | {lug}" if lug else ""),
+            usuario=usr,
+            nombre_responsable=resp,
+        )
+        _limpiar_cache_sheets()
+        return True, f"Compra externa '{conc}' (${val:,.0f}) registrada en Google Sheets."
+    except Exception as e:
+        return False, f"Error registrando gasto en Google Sheets: {str(e)}"

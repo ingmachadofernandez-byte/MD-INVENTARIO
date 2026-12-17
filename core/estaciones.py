@@ -52,6 +52,8 @@ from core.sheets_sync import (
     actualizar_estado_usuario_sheets,
     actualizar_estado_modulo_sheets,
     obtener_domiciliarios_activos_sheets,
+    registrar_gasto_domicilio_sheets,
+    leer_gastos_domicilios_sheets,
 )
 
 
@@ -988,142 +990,12 @@ def _generar_excel_cuadre_domi(df_detalle, df_resumen) -> bytes:
     except Exception:
         return df_detalle.to_csv(index=False).encode("utf-8-sig")
 
-def _extraer_punto_direccion(direccion: str, lat=None, lon=None) -> tuple:
-    """Extrae coordenadas reales o estimadas (grilla urbana) y zona para ordenar entregas por cercanía."""
-    import math
-    import re
-
-    try:
-        if lat is not None and lon is not None and str(lat).strip() and str(lon).strip():
-            return (True, float(lat), float(lon), "GPS")
-    except Exception:
-        pass
-
-    txt = str(direccion or "").strip()
-    m_gps = re.search(r"(-?\d{1,2}\.\d{3,})\s*,\s*(-?\d{1,3}\.\d{3,})", txt)
-    if m_gps:
-        try:
-            return (True, float(m_gps.group(1)), float(m_gps.group(2)), "GPS")
-        except Exception:
-            pass
-
-    up = txt.upper()
-    m_cll = re.search(r"\b(?:CALLE|CLL|CL)\s*(\d+)", up)
-    m_cra = re.search(r"\b(?:CARRERA|CRA|CR|KR|K)\s*(\d+)", up)
-    m_av = re.search(r"\b(?:AVENIDA|AV)\s*(\d+)", up)
-    m_num = re.search(r"#\s*(\d+)", up)
-
-    x_val = None
-    y_val = None
-    if m_cll:
-        y_val = float(m_cll.group(1))
-        if m_num:
-            x_val = float(m_num.group(1))
-    elif m_cra:
-        x_val = float(m_cra.group(1))
-        if m_num:
-            y_val = float(m_num.group(1))
-    elif m_av:
-        y_val = float(m_av.group(1))
-        if m_num:
-            x_val = float(m_num.group(1))
-
-    if x_val is not None or y_val is not None:
-        return (False, x_val if x_val is not None else 0.0, y_val if y_val is not None else 0.0, txt[:28] or "Urbana")
-
-    # Respaldo determinístico por texto/zona si no hay nomenclatura numérica
-    zona_clean = re.sub(r"[^A-Z0-9 ]", "", up).strip()
-    h = sum((i + 1) * ord(c) for i, c in enumerate(zona_clean[:20])) if zona_clean else 9999
-    return (False, float(h % 200), float((h // 200) % 200), txt[:28] or "General")
-
-
-def _ordenar_entregas_por_cercania(df_pendientes: pd.DataFrame) -> pd.DataFrame:
-    """Ordena las entregas pendientes secuencialmente (#1, #2, ...) por proximidad al punto siguiente."""
-    import math
-
-    if df_pendientes is None or df_pendientes.empty:
-        return df_pendientes
-
-    df = df_pendientes.copy().reset_index(drop=True)
-    puntos = []
-    for idx, row in df.iterrows():
-        lat_v = row.get("latitud") if "latitud" in df.columns else row.get("lat")
-        lon_v = row.get("longitud") if "longitud" in df.columns else row.get("lon")
-        puntos.append((idx, _extraer_punto_direccion(str(row.get("direccion") or ""), lat_v, lon_v)))
-
-    def _dist(p1, p2):
-        es_gps1, x1, y1, _ = p1
-        es_gps2, x2, y2, _ = p2
-        if es_gps1 and es_gps2:
-            r = 6371.0
-            dlat = math.radians(x2 - x1)
-            dlon = math.radians(y2 - y1)
-            a = math.sin(dlat / 2) ** 2 + math.cos(math.radians(x1)) * math.cos(math.radians(x2)) * math.sin(dlon / 2) ** 2
-            return 2 * r * math.asin(min(1.0, math.sqrt(a)))
-        return math.hypot(x2 - x1, y2 - y1)
-
-    # Punto de inicio: dirección más cercana al origen (centro/bodega) o primer registro válido
-    restantes = list(range(len(puntos)))
-    origen = (False, 0.0, 0.0, "Origen")
-    actual = min(restantes, key=lambda i: _dist(origen, puntos[i][1]))
-    orden_indices = [actual]
-    restantes.remove(actual)
-
-    while restantes:
-        siguiente = min(restantes, key=lambda i: _dist(puntos[actual][1], puntos[i][1]))
-        orden_indices.append(siguiente)
-        restantes.remove(siguiente)
-        actual = siguiente
-
-    df_ord = df.iloc[orden_indices].copy().reset_index(drop=True)
-    df_ord["orden_ruta"] = list(range(1, len(df_ord) + 1))
-    return df_ord
-
-
 def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> None:
     import re
     import urllib.parse
 
-    def _limpiar_tel(raw_tel: str) -> str:
-        digits = re.sub(r"\D+", "", str(raw_tel or ""))
-        if not digits:
-            return ""
-        if len(digits) == 10 and digits.startswith("3"):
-            return "57" + digits
-        return digits
-
-    def _parse_dt(val: Any) -> Optional[datetime]:
-        if val is None or (isinstance(val, float) and pd.isna(val)):
-            return None
-        txt = str(val).strip()
-        if not txt or txt.lower() in ("none", "nat", "null"):
-            return None
-        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M", "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M"):
-            try:
-                return datetime.strptime(txt[:26], fmt)
-            except ValueError:
-                continue
-        try:
-            dt = pd.to_datetime(txt, errors="coerce")
-            return dt.to_pydatetime() if pd.notna(dt) else None
-        except Exception:
-            return None
-
-    def _fmt_duracion(inicio: Optional[datetime], fin: Optional[datetime]) -> str:
-        if inicio is None:
-            return "—"
-        fin_dt = fin if fin is not None else datetime.now()
-        segundos = max(0, int((fin_dt - inicio).total_seconds()))
-        horas, resto = divmod(segundos, 3600)
-        minutos, segs = divmod(resto, 60)
-        if horas > 0:
-            return f"{horas}h {minutos:02d}m"
-        if minutos > 0:
-            return f"{minutos}m {segs:02d}s"
-        return f"{segs}s"
-
-    st.markdown("### 🛵 Ruta Domiciliarios")
-    st.caption("Panel móvil para gestión de entregas en tiempo real y cuadre de ruta.")
+    st.markdown("### 🛵 Ruta Domiciliarios · Control Contable y Cuadre de Caja")
+    st.caption("Carga rápida desde Excel, registro de entregas/abonos, compras externas y cuadre de caja final.")
 
     domis_disponibles = obtener_domiciliarios_activos_sheets()
     modulo_activo = str(st.session_state.get("modulo_activo") or "").strip().lower()
@@ -1153,222 +1025,6 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
     domi_aliases = obtener_aliases_domiciliario(domi_activo)
     domi_placeholders = ",".join("?" for _ in domi_aliases)
 
-    # --- BLOQUE ADITIVO MÓVIL: Cargar Bolsa con Cámara/Foto + OCR (no altera vista existente) ---
-    with st.expander("Cargar Bolsa a Ruta (Cámara / Foto + OCR)", expanded=False):
-        st.caption(f"Toma foto de la factura física en la bolsa desde el celular y confirma los datos para pasarla a EN_RUTA ({domi_activo}).")
-        try:
-            foto_cam = st.camera_input("Tomar foto de la factura en la bolsa", key="domi_cam_bolsa")
-        except Exception:
-            foto_cam = None
-        foto_sub = st.file_uploader(
-            "O subir / tomar foto desde galería o cámara nativa",
-            type=["jpg", "jpeg", "png", "webp", "heic", "heif"],
-            key="domi_up_bolsa",
-        )
-        img_fuente = foto_cam if foto_cam is not None else foto_sub
-
-        for _k_init, _v_init in (
-            ("domi_ocr_fac", ""),
-            ("domi_ocr_cli", ""),
-            ("domi_ocr_dir", ""),
-            ("domi_ocr_tel", ""),
-            ("domi_ocr_val", 0.0),
-        ):
-            if _k_init not in st.session_state:
-                st.session_state[_k_init] = _v_init
-
-        if img_fuente is not None:
-            import hashlib as _hashlib
-            from pathlib import Path as _Path
-            from datetime import datetime as _dt
-
-            img_bytes = img_fuente.getvalue()
-            img_hash = _hashlib.md5(img_bytes).hexdigest()
-
-            _ev_dir = _Path("data/evidencias_bolsas")
-            _ev_dir.mkdir(parents=True, exist_ok=True)
-            _ext = _Path(getattr(img_fuente, "name", "bolsa.jpg")).suffix or ".jpg"
-            _ruta_img = str(_ev_dir / f"bolsa_{_dt.now().strftime('%Y%m%d_%H%M%S')}{_ext}")
-            _Path(_ruta_img).write_bytes(img_bytes)
-
-            if st.session_state.get("domi_ocr_last_hash") != img_hash:
-                try:
-                    ocr_info = _extraer_texto_factura_ocr(img_bytes)
-                except Exception as exc_ia:
-                    ocr_info = {"vision_ia": False, "vision_error": str(exc_ia)[:180]}
-                st.session_state["domi_ocr_last_hash"] = img_hash
-                st.session_state["domi_ocr_last_info"] = ocr_info
-                st.session_state["domi_ocr_fac"] = ocr_info.get("numero_factura", "")
-                st.session_state["domi_ocr_cli"] = ocr_info.get("cliente", "")
-                st.session_state["domi_ocr_dir"] = ocr_info.get("direccion", "")
-                st.session_state["domi_ocr_tel"] = ocr_info.get("telefono", "")
-                st.session_state["domi_ocr_val"] = float(ocr_info.get("valor_total") or 0.0)
-            else:
-                ocr_info = st.session_state.get("domi_ocr_last_info", {})
-
-            detectados = [
-                lbl for lbl, val in (
-                    ("Factura", ocr_info.get("numero_factura")),
-                    ("Cliente", ocr_info.get("cliente")),
-                    ("Dirección", ocr_info.get("direccion")),
-                    ("Teléfono", ocr_info.get("telefono")),
-                    ("Valor", ocr_info.get("valor_total") if float(ocr_info.get("valor_total") or 0) > 0 else ""),
-                ) if val
-            ]
-            if detectados:
-                motor_lbl = f"Visión IA ({ocr_info.get('vision_modelo') or 'Gemini'})" if ocr_info.get("vision_ia") else "OCR respaldo"
-                st.success(f"{motor_lbl}: datos prellenados ({', '.join(detectados)}). Verifica o completa lo que falte.")
-            elif ocr_info.get("vision_ia"):
-                st.warning("Visión IA (Gemini) analizó la foto pero salió borrosa o sin campos legibles. Toma otra foto con buena luz o digita los datos.")
-            else:
-                st.warning("No se pudieron extraer campos automáticamente. Puedes digitar o completar los datos manualmente.")
-
-            if ocr_info.get("vision_error"):
-                st.caption(f"Diagnóstico Visión IA: {str(ocr_info['vision_error'])[:180]}")
-            if ocr_info.get("ocr_error"):
-                st.caption(f"Diagnóstico OCR: {str(ocr_info['ocr_error'])[:180]}")
-        else:
-            _ruta_img = ""
-
-        fac_ocr = st.text_input("N.° de Factura", placeholder="Ej: FE 28054", key="domi_ocr_fac")
-        cli_ocr = st.text_input("Cliente", placeholder="Nombre del cliente / droguería", key="domi_ocr_cli")
-        dir_ocr = st.text_input("Dirección / Barrio", placeholder="Dirección de entrega", key="domi_ocr_dir")
-        tel_ocr = st.text_input("Teléfono / WhatsApp", placeholder="Ej: 3101234567", key="domi_ocr_tel")
-        val_ocr = st.number_input("Valor ($)", min_value=0.0, step=1000.0, format="%.0f", key="domi_ocr_val")
-        mp_ocr = st.selectbox("Medio de pago", ["Efectivo", "Nequi / Transferencia", "Ya Pagado", "Datáfono"], key="domi_ocr_mp")
-
-        if st.button("Guardar Bolsa en Ruta", key="domi_btn_guardar_bolsa", use_container_width=True):
-            if not fac_ocr.strip() and not cli_ocr.strip():
-                st.warning("Ingresa al menos el N.° de Factura o el Cliente para guardar la bolsa.")
-            else:
-                try:
-                    import sqlite3 as _sq
-                    from datetime import datetime as _dt2
-                    _ahora = _dt2.now().strftime("%Y-%m-%d %H:%M:%S")
-                    _jor = "PM" if _dt2.now().hour >= 13 else "AM"
-                    _domi_sel = domi_activo
-                    _fac_clean = fac_ocr.strip().upper() or f"BOL-{_dt2.now().strftime('%H%M%S')}"
-                    _cli_clean = cli_ocr.strip() or "Cliente por confirmar"
-                    _dir_clean = dir_ocr.strip() or "Sin dirección"
-                    _tel_clean = tel_ocr.strip()
-                    _c = _sq.connect("data/nextura_control.db")
-                    _c.execute(
-                        """
-                        INSERT OR REPLACE INTO pedidos (
-                            numero_factura, cliente, direccion, telefono, estado, oleada,
-                            domiciliario, jornada, fecha_creacion, usuario_creacion,
-                            total_unidades, valor_total, metodo_pago, hora_salida_ruta
-                        ) VALUES (?, ?, ?, ?, 'EN_RUTA', ?, ?, ?, ?, ?, 1, ?, ?, ?)
-                        """,
-                        (
-                            _fac_clean,
-                            _cli_clean,
-                            _dir_clean,
-                            _tel_clean,
-                            _jor,
-                            _domi_sel,
-                            _jor,
-                            _ahora,
-                            _domi_sel,
-                            float(val_ocr),
-                            mp_ocr,
-                            _ahora,
-                        ),
-                    )
-                    _c.commit()
-                    _c.close()
-
-                    try:
-                        sincronizar_factura_a_sheets(
-                            numero_factura=_fac_clean,
-                            cliente=_cli_clean,
-                            despacho=_jor,
-                            domiciliario=_domi_sel,
-                            total_unidades=1,
-                            valor_total=float(val_ocr),
-                            metodo_pago=mp_ocr,
-                            estado="EN_RUTA",
-                            usuario=_domi_sel,
-                            direccion=_dir_clean,
-                            telefono=_tel_clean,
-                            jornada=_jor,
-                        )
-                        registrar_bitacora_movimiento(
-                            factura=_fac_clean,
-                            estacion="domiciliario",
-                            accion="CARGA_BOLSA_RUTA",
-                            detalle=f"Jornada {_jor} | Cliente: {_cli_clean} | Domi: {domi_activo} | Pago: {mp_ocr}",
-                            usuario=usuario_bitacora,
-                            nombre_responsable=responsable_bitacora,
-                        )
-                    except Exception:
-                        pass
-
-                    st.session_state["domi_ocr_last_hash"] = ""
-                    st.success(f"Bolsa {_fac_clean} agregada a EN_RUTA para {_domi_sel}.")
-                    st.rerun()
-                except Exception as _err:
-                    st.error(f"Error al guardar bolsa: {_err}")
-
-    conn = get_connection()
-    try:
-        cols_info = [r["name"] for r in conn.execute("PRAGMA table_info(pedidos)").fetchall()]
-        has_creacion = "fecha_creacion" in cols_info
-        has_entrega = "fecha_entrega" in cols_info
-        has_despacho = "fecha_despacho" in cols_info
-        has_motivo = "motivo_devolucion" in cols_info
-
-        sel_cols = [
-            "numero_factura", "cliente", "direccion", "telefono",
-            "estado", "oleada AS despacho", "total_unidades", "valor_total", "metodo_pago"
-        ]
-        if has_motivo:
-            sel_cols.append("motivo_devolucion")
-        if has_creacion:
-            sel_cols.append("fecha_creacion")
-        if has_despacho:
-            sel_cols.append("fecha_despacho")
-        if has_entrega:
-            sel_cols.append("fecha_entrega")
-
-        order_by = (
-            "ORDER BY CASE estado WHEN 'EN_RUTA' THEN 1 WHEN 'ENTREGADO' THEN 2 WHEN 'DEVUELTO' THEN 3 ELSE 4 END, "
-            + ("fecha_creacion ASC" if has_creacion else "numero_factura ASC")
-        )
-        pedidos_ruta = pd.read_sql_query(
-            f"SELECT {', '.join(sel_cols)} FROM pedidos WHERE TRIM(UPPER(COALESCE(domiciliario, ''))) IN ({domi_placeholders}) AND TRIM(UPPER(COALESCE(estado, ''))) IN ('EN_RUTA', 'ENTREGADO', 'ENTREGADA', 'DEVUELTO', 'DEVUELTA') {order_by}",
-            conn,
-            params=domi_aliases,
-        )
-    finally:
-        conn.close()
-
-    if pedidos_ruta.empty:
-        pedidos_ruta = pd.DataFrame(columns=[
-            "numero_factura", "cliente", "direccion", "telefono", "estado",
-            "despacho", "total_unidades", "valor_total", "metodo_pago"
-        ])
-
-    for col_opt, default_val in [
-        ("cliente", "Cliente sin dato"), ("direccion", "Sin dirección"), ("telefono", ""),
-        ("despacho", ""), ("total_unidades", 0), ("valor_total", 0.0),
-        ("metodo_pago", "EFECTIVO"), ("motivo_devolucion", ""),
-        ("fecha_creacion", ""), ("fecha_despacho", ""), ("fecha_entrega", ""),
-    ]:
-        if col_opt not in pedidos_ruta.columns:
-            pedidos_ruta[col_opt] = default_val
-
-    if not pedidos_ruta.empty:
-        pedidos_ruta["estado"] = (
-            pedidos_ruta["estado"].astype(str).str.strip().str.upper()
-            .replace({"ENTREGADA": "ENTREGADO", "DEVUELTA": "DEVUELTO"})
-        )
-
-    total_despachados = len(pedidos_ruta)
-    entregados = int((pedidos_ruta["estado"] == "ENTREGADO").sum())
-    devueltos = int((pedidos_ruta["estado"] == "DEVUELTO").sum())
-    pendientes = int((pedidos_ruta["estado"] == "EN_RUTA").sum())
-
     if "ruta_flash_msg" in st.session_state:
         _f_tipo, _f_txt = st.session_state.pop("ruta_flash_msg")
         if _f_tipo == "success":
@@ -1378,551 +1034,512 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
         else:
             st.error(_f_txt)
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Despachados", total_despachados)
-    c2.metric("Entregados", entregados)
-    c3.metric("Devueltos", devueltos)
-    c4.metric("Pendientes", pendientes)
+    # 1. Carga rápida desde Excel (N.° de Factura y Valor opcional)
+    with st.expander("📥 Cargar Facturas desde Excel (N.° de Factura y Valor opcional)", expanded=False):
+        st.caption("Pega desde Excel una factura por línea (ej: `FE 28054`) o pares `Factura` + `Valor` separados por tabulación, coma o espacio.")
+        texto_excel = st.text_area(
+            "Pegar facturas desde Excel",
+            placeholder="FE 28054\t145000\nFE 28055\t89000\nFE 28056",
+            height=110,
+            key="domi_excel_paste",
+        )
+        if st.button("📥 Cargar Facturas a Ruta", key="domi_btn_cargar_excel", use_container_width=True):
+            lineas = [ln.strip() for ln in (texto_excel or "").splitlines() if ln.strip()]
+            if not lineas:
+                st.warning("Pega al menos una línea con el N.° de Factura.")
+            else:
+                ahora_xl = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                cargadas = 0
+                conn_xl = get_connection()
+                try:
+                    for ln in lineas:
+                        partes = re.split(r"[\t,;]+|\s{2,}", ln)
+                        if len(partes) == 1 and " " in ln:
+                            tokens = ln.rsplit(" ", 1)
+                            num_cand = re.sub(r"[^\d.]", "", tokens[1])
+                            if num_cand and len(num_cand) >= 3:
+                                partes = tokens
+                        fac_xl = str(partes[0]).strip().upper()
+                        if not fac_xl:
+                            continue
+                        val_xl = 0.0
+                        if len(partes) > 1:
+                            val_clean = re.sub(r"[^\d.]", "", str(partes[1]).replace(",", ""))
+                            try:
+                                val_xl = float(val_clean) if val_clean else 0.0
+                            except Exception:
+                                val_xl = 0.0
 
-    if total_despachados > 0 and pendientes == 0 and total_despachados == (entregados + devueltos):
-        st.success("¡Ruta Cuadrada! Despachados = Entregados + Devueltos.")
+                        existe = conn_xl.execute("SELECT 1 FROM pedidos WHERE numero_factura = ?", (fac_xl,)).fetchone()
+                        if existe:
+                            if val_xl > 0:
+                                conn_xl.execute(
+                                    "UPDATE pedidos SET estado = 'EN_RUTA', domiciliario = ?, jornada = ?, valor_total = ?, hora_salida_ruta = COALESCE(hora_salida_ruta, ?) WHERE numero_factura = ?",
+                                    (domi_activo, jornada, val_xl, ahora_xl, fac_xl),
+                                )
+                            else:
+                                conn_xl.execute(
+                                    "UPDATE pedidos SET estado = 'EN_RUTA', domiciliario = ?, jornada = ?, hora_salida_ruta = COALESCE(hora_salida_ruta, ?) WHERE numero_factura = ?",
+                                    (domi_activo, jornada, ahora_xl, fac_xl),
+                                )
+                        else:
+                            conn_xl.execute(
+                                """INSERT INTO pedidos (
+                                    numero_factura, cliente, direccion, telefono, estado, oleada,
+                                    domiciliario, jornada, fecha_creacion, usuario_creacion,
+                                    total_unidades, valor_total, metodo_pago, hora_salida_ruta
+                                ) VALUES (?, 'Cliente ruta', '', '', 'EN_RUTA', ?, ?, ?, ?, ?, 1, ?, 'Efectivo', ?)""",
+                                (fac_xl, jornada, domi_activo, jornada, ahora_xl, usuario_bitacora, val_xl, ahora_xl),
+                            )
+                        try:
+                            sincronizar_factura_a_sheets(
+                                numero_factura=fac_xl,
+                                cliente="Cliente ruta",
+                                despacho=jornada,
+                                domiciliario=domi_activo,
+                                total_unidades=1,
+                                valor_total=val_xl,
+                                metodo_pago="Efectivo",
+                                estado="EN_RUTA",
+                                usuario=usuario_bitacora,
+                                jornada=jornada,
+                                responsable=responsable_bitacora,
+                            )
+                            registrar_bitacora_movimiento(
+                                factura=fac_xl,
+                                estacion="domiciliario",
+                                accion="CARGA_EXCEL_RUTA",
+                                detalle=f"Jornada {jornada} | Cargada en ruta (${val_xl:,.0f})",
+                                usuario=usuario_bitacora,
+                                nombre_responsable=responsable_bitacora,
+                            )
+                        except Exception:
+                            pass
+                        cargadas += 1
+                    conn_xl.commit()
+                finally:
+                    conn_xl.close()
+                try:
+                    st.cache_data.clear()
+                except Exception:
+                    pass
+                st.session_state["ruta_flash_msg"] = ("success", f"{cargadas} factura(s) cargada(s) a EN_RUTA para {domi_activo}.")
+                st.rerun()
 
+    # Consultar pedidos del domiciliario en SQLite
+    conn = get_connection()
+    try:
+        pedidos_ruta = pd.read_sql_query(
+            f"""
+            SELECT
+                numero_factura,
+                COALESCE(cliente, 'Cliente ruta') AS cliente,
+                COALESCE(direccion, '') AS direccion,
+                COALESCE(telefono, '') AS telefono,
+                estado,
+                COALESCE(oleada, '') AS despacho,
+                COALESCE(total_unidades, 1) AS total_unidades,
+                COALESCE(valor_total, 0.0) AS valor_total,
+                COALESCE(metodo_pago, 'Efectivo') AS metodo_pago,
+                COALESCE(valor_abonado, 0.0) AS valor_abonado,
+                COALESCE(saldo_pendiente, 0.0) AS saldo_pendiente,
+                COALESCE(motivo_devolucion, '') AS motivo_devolucion,
+                fecha_creacion,
+                COALESCE(hora_salida_ruta, '') AS fecha_despacho,
+                COALESCE(fecha_entrega, '') AS fecha_entrega
+            FROM pedidos
+            WHERE TRIM(UPPER(COALESCE(domiciliario, ''))) IN ({domi_placeholders})
+              AND UPPER(COALESCE(jornada, 'AM')) = UPPER(?)
+              AND date(fecha_creacion) = date('now', 'localtime')
+            ORDER BY
+                CASE estado
+                    WHEN 'EN_RUTA' THEN 1
+                    WHEN 'ENTREGADO' THEN 2
+                    WHEN 'DEVUELTO' THEN 3
+                    ELSE 4
+                END,
+                fecha_creacion ASC
+            """,
+            conn,
+            params=domi_aliases + (jornada,),
+        )
+    finally:
+        conn.close()
+
+    if pedidos_ruta.empty:
+        pedidos_ruta = pd.DataFrame(columns=[
+            "numero_factura", "cliente", "direccion", "telefono", "estado",
+            "despacho", "total_unidades", "valor_total", "metodo_pago",
+            "valor_abonado", "saldo_pendiente", "motivo_devolucion",
+            "fecha_creacion", "fecha_despacho", "fecha_entrega",
+        ])
+
+    pedidos_ruta["estado"] = (
+        pedidos_ruta["estado"].astype(str).str.strip().str.upper()
+        .replace({"ENTREGADA": "ENTREGADO", "DEVUELTA": "DEVUELTO"})
+    )
+
+    # 2. Registro simple de Factura, Valor, Abono y Medio de Pago
+    st.markdown("#### Registro de Entrega, Abono o Devolución")
+    en_ruta_df = pedidos_ruta[pedidos_ruta["estado"] == "EN_RUTA"]
+    opciones_fac = ["Escribir nueva factura..."] + [str(f).strip() for f in en_ruta_df["numero_factura"].tolist() if str(f).strip()]
+    mapa_en_ruta = {
+        str(r["numero_factura"]).strip(): r
+        for _, r in en_ruta_df.iterrows()
+    }
+
+    with st.container(border=True):
+        c_sel1, c_sel2 = st.columns([1.4, 1])
+        with c_sel1:
+            idx_ini = 1 if len(opciones_fac) > 1 else 0
+            fac_pick = st.selectbox("Seleccionar Factura pendiente", opciones_fac, index=idx_ini, key="domi_reg_fac_pick")
+            if fac_pick == "Escribir nueva factura...":
+                fac_reg = st.text_input("N.° de Factura *", placeholder="Ej: FE 28054", key="domi_reg_fac_txt").strip().upper()
+                val_sug = 0.0
+                cli_sug = "Cliente ruta"
+            else:
+                fac_reg = fac_pick
+                info_r = mapa_en_ruta.get(fac_reg, {})
+                val_sug = float(info_r.get("valor_total") or 0.0)
+                cli_sug = str(info_r.get("cliente") or "Cliente ruta")
+                st.caption(f"Cliente: **{cli_sug}**")
+
+        with c_sel2:
+            val_reg = st.number_input(
+                "Valor Total ($) *",
+                min_value=0.0,
+                value=float(val_sug),
+                step=1000.0,
+                format="%.0f",
+                key=f"domi_reg_val_{fac_pick}",
+            )
+
+        medio_reg = st.selectbox(
+            "Estado / Medio de Pago *",
+            ["Efectivo", "Nequi / Transf.", "Ya Pagado", "Datáfono", "Abono", "Devuelto / Novedad"],
+            key="domi_reg_medio",
+        )
+
+        valor_abono = 0.0
+        saldo_pend = 0.0
+        medio_abono = "Efectivo"
+        motivo_dev = ""
+        obs_dev = ""
+
+        if medio_reg == "Abono":
+            ca1, ca2 = st.columns(2)
+            with ca1:
+                valor_abono = st.number_input(
+                    "Valor Abonado ($) *",
+                    min_value=0.0,
+                    value=0.0,
+                    step=1000.0,
+                    format="%.0f",
+                    key="domi_reg_abono_val",
+                )
+            with ca2:
+                medio_abono = st.selectbox(
+                    "Medio de Pago del Abono *",
+                    ["Efectivo", "Nequi / Transf.", "Datáfono"],
+                    key="domi_reg_abono_mp",
+                )
+            saldo_pend = max(0.0, float(val_reg) - float(valor_abono))
+            st.info(f"Saldo Pendiente calculado: **${saldo_pend:,.0f}** (Valor Total ${val_reg:,.0f} - Abonado ${valor_abono:,.0f})")
+        elif medio_reg == "Devuelto / Novedad":
+            cd1, cd2 = st.columns(2)
+            with cd1:
+                motivo_dev = st.selectbox(
+                    "Motivo / Novedad",
+                    ["Droguería cerrada", "Dirección errada", "Cliente no recibe", "Rechazo parcial / avería", "Otra novedad"],
+                    key="domi_reg_motivo_dev",
+                )
+            with cd2:
+                obs_dev = st.text_input("Observación", placeholder="Detalle breve...", key="domi_reg_obs_dev")
+
+        if st.button("✅ Confirmar Registro", key="domi_btn_confirmar_reg", type="primary", use_container_width=True):
+            if not fac_reg:
+                st.warning("Ingresa o selecciona un N.° de Factura.")
+            else:
+                ahora_reg = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                conn_chk = get_connection()
+                try:
+                    ex = conn_chk.execute("SELECT 1 FROM pedidos WHERE numero_factura = ?", (fac_reg,)).fetchone()
+                    if not ex:
+                        conn_chk.execute(
+                            """INSERT INTO pedidos (
+                                numero_factura, cliente, direccion, telefono, estado, oleada,
+                                domiciliario, jornada, fecha_creacion, usuario_creacion,
+                                total_unidades, valor_total, metodo_pago, hora_salida_ruta
+                            ) VALUES (?, ?, '', '', 'EN_RUTA', ?, ?, ?, ?, ?, 1, ?, ?, ?)""",
+                            (fac_reg, cli_sug, jornada, domi_activo, jornada, ahora_reg, usuario_bitacora, float(val_reg), medio_reg, ahora_reg),
+                        )
+                        conn_chk.commit()
+                finally:
+                    conn_chk.close()
+
+                if medio_reg == "Devuelto / Novedad":
+                    det_dev = f"{motivo_dev}" + (f" - {obs_dev.strip()}" if obs_dev.strip() else "")
+                    for fn_d in (
+                        lambda: registrar_devolucion_ruta(fac_reg, domi_activo, motivo_dev, obs_dev.strip()),
+                        lambda: registrar_novedad_ruta_db(
+                            numero_factura=fac_reg, cliente=cli_sug, direccion="", telefono="",
+                            domiciliario=domi_activo, jornada=jornada, tipo_novedad=motivo_dev,
+                            detalle=obs_dev.strip(), minutos_transcurridos=0,
+                            fecha_hora=ahora_reg, fecha_dia=ahora_reg[:10],
+                        ),
+                        lambda: sincronizar_novedad_a_sheets(
+                            domiciliario=domi_activo, jornada=jornada, numero_factura=fac_reg,
+                            cliente=cli_sug, direccion="", telefono="", tipo_novedad=motivo_dev,
+                            detalle=obs_dev.strip(), minutos_transcurridos=0,
+                            fecha_hora=ahora_reg, fecha_dia=ahora_reg[:10],
+                        ),
+                        lambda: sincronizar_factura_a_sheets(
+                            numero_factura=fac_reg, cliente=cli_sug, despacho=jornada,
+                            domiciliario=domi_activo, total_unidades=1, valor_total=float(val_reg),
+                            metodo_pago="Devuelto", estado="DEVUELTO", usuario=usuario_bitacora,
+                            jornada=jornada, responsable=responsable_bitacora,
+                        ),
+                        lambda: registrar_bitacora_movimiento(
+                            factura=fac_reg, estacion="domiciliario", accion="DEVOLUCION_NOVEDAD_RUTA",
+                            detalle=f"Jornada {jornada} | {det_dev}",
+                            usuario=usuario_bitacora, nombre_responsable=responsable_bitacora,
+                        ),
+                    ):
+                        try:
+                            fn_d()
+                        except Exception:
+                            pass
+                    ScanEngine.play_feedback_sound("OK", enabled=sonido_activo)
+                    st.session_state["ruta_flash_msg"] = ("warning", f"Factura {fac_reg} registrada como DEVUELTO ({motivo_dev}).")
+                    st.rerun()
+                else:
+                    mp_final = f"Abono - {medio_abono}" if medio_reg == "Abono" else medio_reg
+                    abono_final = float(valor_abono) if medio_reg == "Abono" else float(val_reg)
+                    saldo_final = float(saldo_pend) if medio_reg == "Abono" else 0.0
+                    ok_e, err_e, ped_u = marcar_pedido_entregado_ruta(
+                        numero_factura=fac_reg,
+                        usuario_entrega=domi_activo,
+                        valor_total=float(val_reg),
+                        metodo_pago=mp_final,
+                        valor_abonado=abono_final,
+                        saldo_pendiente=saldo_final,
+                    )
+                    if ok_e:
+                        try:
+                            sincronizar_factura_a_sheets(
+                                numero_factura=fac_reg,
+                                cliente=(ped_u or {}).get("cliente", cli_sug),
+                                despacho=jornada,
+                                domiciliario=domi_activo,
+                                total_unidades=int((ped_u or {}).get("total_unidades") or 1),
+                                valor_total=float(val_reg),
+                                metodo_pago=mp_final,
+                                estado="ENTREGADO",
+                                usuario=usuario_bitacora,
+                                jornada=jornada,
+                                fecha_entrega=ahora_reg,
+                                responsable=responsable_bitacora,
+                                valor_abonado=abono_final,
+                                saldo_pendiente=saldo_final,
+                            )
+                            registrar_bitacora_movimiento(
+                                factura=fac_reg,
+                                estacion="domiciliario",
+                                accion="ENTREGA_PEDIDO",
+                                detalle=f"Jornada {jornada} | {mp_final} | Total: ${val_reg:,.0f}" + (f" | Abono: ${abono_final:,.0f} | Saldo: ${saldo_final:,.0f}" if medio_reg == "Abono" else ""),
+                                usuario=usuario_bitacora,
+                                nombre_responsable=responsable_bitacora,
+                            )
+                        except Exception:
+                            pass
+                        ScanEngine.play_feedback_sound("OK", enabled=sonido_activo)
+                        st.session_state["ruta_flash_msg"] = ("success", f"Factura {fac_reg} registrada ({mp_final}).")
+                        st.rerun()
+                    else:
+                        st.error(err_e)
+
+    # 3. Compras Externas / Gastos con dinero de la caja
+    st.markdown("#### Compras Externas / Gastos")
+    with st.form("form_compra_externa_domi", clear_on_submit=True):
+        cg1, cg2, cg3, cg4 = st.columns([1.8, 1, 1.3, 1])
+        with cg1:
+            g_concepto = st.text_input("Concepto / Producto comprado *", placeholder="Ej: Gasolina / Bolsa / Compra farmacia")
+        with cg2:
+            g_valor = st.number_input("Valor pagado ($) *", min_value=0.0, step=1000.0, format="%.0f")
+        with cg3:
+            g_lugar = st.text_input("Lugar / Proveedor o Factura (opcional)", placeholder="Ej: Estación Terpel / FE-123")
+        with cg4:
+            g_medio = st.selectbox("Medio usado", ["Efectivo", "Nequi / Transf."], index=0)
+
+        if st.form_submit_button("🧾 Registrar Compra Externa / Gasto", use_container_width=True):
+            ok_g, msg_g = registrar_gasto_domicilio_sheets(
+                concepto=g_concepto,
+                valor=g_valor,
+                lugar_factura=g_lugar,
+                medio_pago=g_medio,
+                jornada=jornada,
+                domiciliario=domi_activo,
+                usuario=usuario_bitacora,
+                nombre_responsable=responsable_bitacora,
+            )
+            if ok_g:
+                st.session_state["ruta_flash_msg"] = ("success", msg_g)
+                st.rerun()
+            else:
+                st.error(msg_g)
+
+    # 4. Cuadre de Caja Final
     st.divider()
+    st.markdown(f"#### 💰 Cuadre de Caja Final · {domi_activo} ({jornada})")
 
-    tiempos_cache = st.session_state.setdefault("tiempos_entrega_ruta", {})
-    novedades_cache = st.session_state.setdefault("novedades_ruta_log", {})
-    key_turno = f"{domi_activo}_{jornada}_{datetime.now().strftime('%Y%m%d')}"
-    novedades_turno = novedades_cache.setdefault(key_turno, [])
+    total_facturas = len(pedidos_ruta)
+    entregadas_df = pedidos_ruta[pedidos_ruta["estado"] == "ENTREGADO"]
+    total_entregadas = len(entregadas_df)
 
-    relacion_filas = []
     total_efectivo = 0.0
     total_nequi_transf = 0.0
-    total_ya_pagado = 0.0
     total_datafono = 0.0
-    total_transf_otros = 0.0
-    total_recaudado = 0.0
-    total_devuelto_valor = 0.0
+    total_ya_pagado = 0.0
+    total_saldo_pendiente = 0.0
+    relacion_filas = []
 
     for _, row in pedidos_ruta.iterrows():
         fac = str(row["numero_factura"] or "").strip()
-        cli = str(row["cliente"] or "Cliente sin dato").strip()
+        cli = str(row["cliente"] or "Cliente ruta").strip()
         est = str(row["estado"] or "").strip()
-        mpago = str(row["metodo_pago"] or "EFECTIVO").strip()
+        mpago = str(row["metodo_pago"] or "Efectivo").strip()
         val_num = float(row["valor_total"] or 0.0)
+        abono_num = float(row.get("valor_abonado") or 0.0)
+        saldo_num = float(row.get("saldo_pendiente") or 0.0)
 
-        dt_inicio = (
-            _parse_dt(row.get("fecha_despacho"))
-            or _parse_dt(row.get("fecha_creacion"))
-            or _parse_dt(tiempos_cache.get(fac, {}).get("inicio"))
-        )
-        if dt_inicio is None and est == "EN_RUTA":
-            dt_inicio = datetime.now()
-            tiempos_cache.setdefault(fac, {})["inicio"] = dt_inicio.strftime("%Y-%m-%d %H:%M:%S")
-
-        dt_fin = _parse_dt(row.get("fecha_entrega")) or _parse_dt(tiempos_cache.get(fac, {}).get("fin"))
-        if est in ("ENTREGADO", "DEVUELTO") and dt_fin is None:
-            dt_fin = datetime.now()
-            tiempos_cache.setdefault(fac, {})["fin"] = dt_fin.strftime("%Y-%m-%d %H:%M:%S")
-
-        tiempo_str = _fmt_duracion(dt_inicio, dt_fin if est != "EN_RUTA" else None)
-
-        recaudo_pedido = val_num if est == "ENTREGADO" else 0.0
+        mp_up = mpago.upper()
+        recaudado_fac = 0.0
         if est == "ENTREGADO":
-            total_recaudado += val_num
-            mp_up = mpago.upper()
-            if "EFECTIVO" in mp_up:
+            if "ABONO" in mp_up:
+                monto_rec = abono_num if abono_num > 0 else max(0.0, val_num - saldo_num)
+                recaudado_fac = monto_rec
+                total_saldo_pendiente += saldo_num
+                if "NEQUI" in mp_up or "TRANSF" in mp_up:
+                    total_nequi_transf += monto_rec
+                elif "DATAFONO" in mp_up or "DATÁFONO" in mp_up:
+                    total_datafono += monto_rec
+                else:
+                    total_efectivo += monto_rec
+            elif "EFECTIVO" in mp_up:
+                recaudado_fac = val_num
                 total_efectivo += val_num
             elif "NEQUI" in mp_up or "TRANSFER" in mp_up or "DAVIPLATA" in mp_up or "BANCOLOMBIA" in mp_up:
+                recaudado_fac = val_num
                 total_nequi_transf += val_num
-                total_transf_otros += val_num
-            elif "YA PAGADO" in mp_up or "ANTICIPADO" in mp_up:
-                total_ya_pagado += val_num
-                total_transf_otros += val_num
             elif "DATAFONO" in mp_up or "DATÁFONO" in mp_up:
+                recaudado_fac = val_num
                 total_datafono += val_num
-                total_transf_otros += val_num
+            elif "YA PAGADO" in mp_up or "ANTICIPADO" in mp_up:
+                recaudado_fac = val_num
+                total_ya_pagado += val_num
             else:
-                total_transf_otros += val_num
-        elif est == "DEVUELTO":
-            total_devuelto_valor += val_num
+                recaudado_fac = val_num
+                total_efectivo += val_num
 
         relacion_filas.append({
             "Factura": fac,
-            "Droguería / Cliente": cli,
+            "Cliente": cli,
             "Estado": est,
             "Medio de Pago": mpago,
-            "Recaudado": f"${recaudo_pedido:,.0f}",
-            "Valor Factura": f"${val_num:,.0f}",
-            "Tiempo Entrega": tiempo_str,
+            "Valor Total": f"${val_num:,.0f}",
+            "Recaudado": f"${recaudado_fac:,.0f}",
+            "Saldo Pendiente": f"${saldo_num:,.0f}",
         })
 
-    en_ruta_df = pedidos_ruta[pedidos_ruta["estado"] == "EN_RUTA"]
-    if en_ruta_df.empty:
-        st.info("No tienes entregas pendientes en tu ruta actual.")
-    else:
-        en_ruta_ord = _ordenar_entregas_por_cercania(en_ruta_df)
-        primera_ent = en_ruta_ord.iloc[0]
-        st.success(
-            f"🎯 **PRÓXIMA ENTREGA (#1):** Factura **{primera_ent['numero_factura']}** · "
-            f"**{primera_ent['cliente']}** · 📍 {primera_ent['direccion'] or 'Sin dirección'} · "
-            f"💵 **${float(primera_ent['valor_total'] or 0):,.0f}**"
+    gastos_hoy_rows = []
+    try:
+        conn_g = get_connection()
+        gastos_db = pd.read_sql_query(
+            f"""SELECT fecha_hora, concepto, valor, COALESCE(lugar_factura, '') AS lugar_factura, COALESCE(medio_pago, 'Efectivo') AS medio_pago
+                FROM gastos_domicilios
+                WHERE TRIM(UPPER(COALESCE(domiciliario, ''))) IN ({domi_placeholders})
+                  AND UPPER(COALESCE(jornada, 'AM')) = UPPER(?)
+                  AND fecha_dia = date('now', 'localtime')
+                ORDER BY id DESC""",
+            conn_g,
+            params=domi_aliases + (jornada,),
         )
-        st.markdown(f"#### Entregas Pendientes en Orden Sugerido ({len(en_ruta_ord)})")
-        for _, ped in en_ruta_ord.iterrows():
-            orden_num = int(ped.get("orden_ruta") or 1)
-            num_fac = str(ped["numero_factura"] or "").strip()
-            cliente_txt = str(ped["cliente"] or "Cliente sin dato").strip()
-            dir_txt = str(ped["direccion"] or "Sin dirección").strip()
-            tel_limpio = _limpiar_tel(str(ped["telefono"] or ""))
-            val_ped = float(ped["valor_total"] or 0.0)
-            und_ped = int(ped["total_unidades"] or 0)
-            mpago_ped = str(ped["metodo_pago"] or "EFECTIVO").strip()
-            desp_ped = str(ped["despacho"] or "").strip()
+        conn_g.close()
+        if not gastos_db.empty:
+            gastos_hoy_rows = gastos_db.to_dict("records")
+    except Exception:
+        gastos_hoy_rows = []
 
-            dt_ini_ped = (
-                _parse_dt(ped.get("fecha_despacho"))
-                or _parse_dt(ped.get("fecha_creacion"))
-                or _parse_dt(tiempos_cache.get(num_fac, {}).get("inicio"))
-            )
-            tiempo_en_curso = _fmt_duracion(dt_ini_ped, None)
-
-            with st.container(border=True):
-                col_info, col_acc = st.columns([3, 2], vertical_alignment="center")
-                with col_info:
-                    badge_prox = " ⭐ PRÓXIMA" if orden_num == 1 else ""
-                    st.markdown(f"**### #{orden_num}{badge_prox} · {num_fac}** · **{cliente_txt}**")
-                    st.markdown(f"📍 **Dirección:** {dir_txt}")
-                    if tel_limpio:
-                        st.markdown(f"📞 **Teléfono:** [{ped['telefono']}](tel:{tel_limpio}) | [WhatsApp](https://wa.me/{tel_limpio})")
-                    st.markdown(
-                        f"💵 **Cobrar:** ${val_ped:,.0f} ({mpago_ped}) | 📦 **Paquete:** {und_ped} UND"
-                        + (f" | 🕒 **Despacho:** {desp_ped}" if desp_ped else "")
-                        + f" | ⏱️ **Tiempo en ruta:** {tiempo_en_curso}"
-                    )
-
-                with col_acc:
-                    if st.button("✅ Marcar ENTREGADO", key=f"btn_ent_{num_fac}", type="primary", use_container_width=True):
-                        ahora_ent = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        tiempos_cache.setdefault(num_fac, {})["fin"] = ahora_ent
-                        ok_ent = False
-                        err_ent = ""
-                        ped_upd = None
-                        try:
-                            res = marcar_pedido_entregado_ruta(num_fac, domi_activo)
-                            if isinstance(res, tuple):
-                                ok_ent = bool(res[0])
-                                err_ent = str(res[1] or "")
-                                ped_upd = res[2] if len(res) > 2 else None
-                            else:
-                                ok_ent = bool(res)
-                        except Exception as exc_ent:
-                            ok_ent = False
-                            err_ent = str(exc_ent)
-
-                        if not ok_ent:
-                            c_upd = get_connection()
-                            try:
-                                cols_p = [r["name"] for r in c_upd.execute("PRAGMA table_info(pedidos)").fetchall()]
-                                if "fecha_entrega" in cols_p and "hora_entrega" in cols_p:
-                                    c_upd.execute(
-                                        "UPDATE pedidos SET estado = 'ENTREGADO', fecha_entrega = ?, hora_entrega = ? WHERE TRIM(UPPER(numero_factura)) = TRIM(UPPER(?))",
-                                        (ahora_ent, ahora_ent[11:19], num_fac),
-                                    )
-                                elif "fecha_entrega" in cols_p:
-                                    c_upd.execute(
-                                        "UPDATE pedidos SET estado = 'ENTREGADO', fecha_entrega = ? WHERE TRIM(UPPER(numero_factura)) = TRIM(UPPER(?))",
-                                        (ahora_ent, num_fac),
-                                    )
-                                else:
-                                    c_upd.execute(
-                                        "UPDATE pedidos SET estado = 'ENTREGADO' WHERE TRIM(UPPER(numero_factura)) = TRIM(UPPER(?))",
-                                        (num_fac,),
-                                    )
-                                if c_upd.total_changes > 0:
-                                    c_upd.commit()
-                                    ok_ent = True
-                                else:
-                                    err_ent = f"No se encontró la factura {num_fac} en SQLite."
-                            except Exception as exc_fb:
-                                c_upd.rollback()
-                                ok_ent = False
-                                err_ent = str(exc_fb)
-                            finally:
-                                c_upd.close()
-
-                        if ok_ent:
-                            sync_ok = False
-                            sync_msg = ""
-                            try:
-                                sync_ok, sync_msg = sincronizar_factura_a_sheets(
-                                    numero_factura=num_fac,
-                                    cliente=(ped_upd or {}).get("cliente", cliente_txt),
-                                    despacho=(ped_upd or {}).get("oleada", desp_ped or jornada),
-                                    domiciliario=(ped_upd or {}).get("domiciliario", domi_activo),
-                                    total_unidades=int((ped_upd or {}).get("total_unidades") or und_ped),
-                                    valor_total=float((ped_upd or {}).get("valor_total") or val_ped),
-                                    metodo_pago=(ped_upd or {}).get("metodo_pago", mpago_ped),
-                                    estado="ENTREGADO",
-                                    usuario=domi_activo,
-                                    direccion=(ped_upd or {}).get("direccion", dir_txt),
-                                    telefono=(ped_upd or {}).get("telefono", str(ped.get("telefono") or "")),
-                                    jornada=(ped_upd or {}).get("jornada", jornada),
-                                    fecha_entrega=(ped_upd or {}).get("fecha_entrega", ahora_ent),
-                                )
-                                registrar_bitacora_movimiento(
-                                    factura=num_fac,
-                                    estacion="domiciliario",
-                                    accion="ENTREGA_PEDIDO",
-                                    detalle=f"Jornada {jornada} | Entregado por {responsable_bitacora} | Cliente: {cliente_txt} | Pago: {mpago_ped} (${val_ped:,.0f})",
-                                    usuario=usuario_bitacora,
-                                    nombre_responsable=responsable_bitacora,
-                                )
-                            except Exception as exc_sh:
-                                sync_ok = False
-                                sync_msg = str(exc_sh)
-
-                            ScanEngine.play_feedback_sound("OK", enabled=sonido_activo)
-                            if sync_ok:
-                                st.session_state["ruta_flash_msg"] = ("success", f"Factura {num_fac} marcada como ENTREGADA y sincronizada con Sheets.")
-                            else:
-                                st.session_state["ruta_flash_msg"] = ("warning", f"Factura {num_fac} marcada como ENTREGADA en base local. Aviso Sheets: {sync_msg}")
-                            st.rerun()
-                        else:
-                            ScanEngine.play_feedback_sound("ERROR", enabled=sonido_activo)
-                            st.error(f"Error al marcar entrega de {num_fac}: {err_ent}")
-
-                    with st.expander("↩️ Marcar DEVUELTO / Novedad", expanded=False):
-                        motivo_sel = st.selectbox(
-                            "Motivo / Novedad",
-                            ["Droguería cerrada", "Dirección errada", "Cliente no recibe", "Rechazo parcial / avería", "Otra novedad"],
-                            key=f"mot_dev_{num_fac}",
-                        )
-                        obs_sel = st.text_input(
-                            "Observación",
-                            placeholder="Ej. Cerrada hasta las 2:00 pm",
-                            key=f"obs_dev_{num_fac}",
-                        )
-                        if st.button("Confirmar Devolución", key=f"btn_conf_dev_{num_fac}", use_container_width=True):
-                            tiempos_cache.setdefault(num_fac, {})["fin"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                            hora_txt = datetime.now().strftime("%H:%M")
-                            detalle_txt = f"{motivo_sel}" + (f" - {obs_sel.strip()}" if obs_sel.strip() else "")
-                            novedades_turno.append(f"[{hora_txt}] Fac {num_fac} ({cliente_txt}): {detalle_txt}")
-
-                            ahora_full = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                            ahora_dia = datetime.now().strftime("%Y-%m-%d")
-                            mins_nov = 0
-                            if dt_ini_ped is not None:
-                                mins_nov = max(0, int((datetime.now() - dt_ini_ped).total_seconds() // 60))
-
-                            for fn_call in (
-                                lambda: registrar_devolucion_ruta(
-                                    numero_factura=num_fac,
-                                    domiciliario=domi_activo,
-                                    motivo=motivo_sel,
-                                    observacion=obs_sel.strip(),
-                                ),
-                                lambda: registrar_novedad_ruta_db(
-                                    numero_factura=num_fac,
-                                    cliente=cliente_txt,
-                                    direccion=dir_txt,
-                                    telefono=str(ped.get("telefono") or ""),
-                                    domiciliario=domi_activo,
-                                    jornada=jornada,
-                                    tipo_novedad=motivo_sel,
-                                    detalle=obs_sel.strip(),
-                                    minutos_transcurridos=mins_nov,
-                                    fecha_hora=ahora_full,
-                                    fecha_dia=ahora_dia,
-                                ),
-                                lambda: sincronizar_novedad_a_sheets(
-                                    domiciliario=domi_activo,
-                                    jornada=jornada,
-                                    numero_factura=num_fac,
-                                    cliente=cliente_txt,
-                                    direccion=dir_txt,
-                                    telefono=str(ped.get("telefono") or ""),
-                                    tipo_novedad=motivo_sel,
-                                    detalle=obs_sel.strip(),
-                                    minutos_transcurridos=mins_nov,
-                                    fecha_hora=ahora_full,
-                                    fecha_dia=ahora_dia,
-                                ),
-                                lambda: sincronizar_todo_a_sheets(),
-                                lambda: registrar_bitacora_movimiento(
-                                    factura=num_fac,
-                                    estacion="domiciliario",
-                                    accion="DEVOLUCION_NOVEDAD_RUTA",
-                                    detalle=f"Jornada {jornada} | {detalle_txt}",
-                                    usuario=usuario_bitacora,
-                                    nombre_responsable=responsable_bitacora,
-                                ),
-                            ):
-                                try:
-                                    fn_call()
-                                except Exception:
-                                    pass
-
-                            ScanEngine.play_feedback_sound("OK", enabled=sonido_activo)
-                            st.rerun()
-
-    st.divider()
-
-    st.markdown(f"#### 💰 Relación de Recaudo, Medio de Pago y Tiempo de Entrega · {domi_activo}")
-    mr1, mr2, mr3, mr4 = st.columns(4)
-    mr1.metric("Efectivo", f"${total_efectivo:,.0f}")
-    mr2.metric("Transferencias / Otros", f"${total_transf_otros:,.0f}")
-    mr3.metric("Total Recaudado", f"${total_recaudado:,.0f}")
-    mr4.metric("Total Devuelto", f"${total_devuelto_valor:,.0f}")
-    st.caption(
-        f"Desglose medios ({domi_activo}): **Efectivo:** ${total_efectivo:,.0f} · "
-        f"**Nequi / Transferencia:** ${total_nequi_transf:,.0f} · "
-        f"**Ya Pagado:** ${total_ya_pagado:,.0f} · "
-        f"**Datáfono:** ${total_datafono:,.0f}"
+    total_gastos = sum(float(g.get("valor") or 0.0) for g in gastos_hoy_rows)
+    total_gastos_efectivo = sum(
+        float(g.get("valor") or 0.0)
+        for g in gastos_hoy_rows
+        if "EFECTIVO" in str(g.get("medio_pago") or "EFECTIVO").upper()
     )
+    efectivo_neto_entregar = total_efectivo - total_gastos_efectivo
+
+    q1, q2, q3, q4 = st.columns(4)
+    q1.metric("Facturas / Entregadas", f"{total_facturas} / {total_entregadas}")
+    q2.metric("Efectivo Recaudado", f"${total_efectivo:,.0f}")
+    q3.metric("Nequi / Transf.", f"${total_nequi_transf:,.0f}")
+    q4.metric("Datáfono", f"${total_datafono:,.0f}")
+
+    q5, q6, q7, q8 = st.columns(4)
+    q5.metric("Ya Pagado", f"${total_ya_pagado:,.0f}")
+    q6.metric("Saldo Pendiente (Abonos)", f"${total_saldo_pendiente:,.0f}")
+    q7.metric("(-) Compras Externas", f"${total_gastos:,.0f}", help=f"En efectivo: ${total_gastos_efectivo:,.0f}")
+    q8.metric("(=) Efectivo Neto a Entregar", f"${efectivo_neto_entregar:,.0f}")
 
     if relacion_filas:
         st.dataframe(pd.DataFrame(relacion_filas), use_container_width=True, hide_index=True)
     else:
-        st.caption(f"Sin domicilios registrados para {domi_activo}.")
+        st.caption(f"Sin facturas registradas hoy para {domi_activo}.")
 
-    st.divider()
+    if gastos_hoy_rows:
+        st.caption("**Detalle de Compras Externas / Gastos del turno:**")
+        st.dataframe(pd.DataFrame(gastos_hoy_rows), use_container_width=True, hide_index=True)
 
-    # --- BLOQUE ADITIVO: Descarga Cuadre en Excel (.xlsx) ---
-    if "btn_dl_cuadre_xlsx" not in st.session_state:
-        try:
-            import sqlite3 as _sq_ex
-            from datetime import date as _dt_ex
-            import pandas as _pd_ex
-
-            _domi_ex = domi_activo
-            _aliases_ex = obtener_aliases_domiciliario(_domi_ex)
-            _ph_ex = ",".join("?" for _ in _aliases_ex)
-            _hoy_ex = _dt_ex.today().strftime("%Y-%m-%d")
-            _c_ex = _sq_ex.connect("data/nextura_control.db")
-            _df_ex = _pd_ex.read_sql_query(
-                f"SELECT * FROM pedidos WHERE TRIM(UPPER(COALESCE(domiciliario, ''))) IN ({_ph_ex})",
-                _c_ex,
-                params=_aliases_ex,
-            )
-            _c_ex.close()
-
-            if not _df_ex.empty:
-                _col_fec = "fecha_entrega" if "fecha_entrega" in _df_ex.columns else "fecha_creacion"
-                _dt_series = _pd_ex.to_datetime(
-                    _df_ex.get("fecha_entrega", _df_ex.get("fecha_creacion", "")),
-                    errors="coerce",
-                )
-                _df_hoy = _df_ex[_dt_series.dt.strftime("%Y-%m-%d") == _hoy_ex]
-                _df_base = _df_hoy if not _df_hoy.empty else _df_ex
-
-                _df_det = _pd_ex.DataFrame({
-                    "Numero_Factura": _df_base["numero_factura"].astype(str),
-                    "Fecha": _dt_series.loc[_df_base.index].dt.strftime("%Y-%m-%d %H:%M").fillna(
-                        _df_base.get("fecha_creacion", "").astype(str)
-                    ),
-                    "Medio_Pago": _df_base.get("metodo_pago", "Efectivo").fillna("Efectivo").astype(str),
-                    "Cliente": _df_base.get("cliente", "-").fillna("-").astype(str),
-                    "Estado": _df_base.get("estado", "EN_RUTA").fillna("EN_RUTA").astype(str),
-                    "Valor": _pd_ex.to_numeric(_df_base.get("valor_total", 0), errors="coerce").fillna(0.0),
-                })
-
-                _df_res = (
-                    _df_det.groupby("Medio_Pago", as_index=False)
-                    .agg(Facturas=("Numero_Factura", "count"), Total_Recaudado=("Valor", "sum"))
-                    .sort_values("Total_Recaudado", ascending=False)
-                )
-                _tot_gral = float(_df_det["Valor"].sum())
-                _df_det_export = _pd_ex.concat(
-                    [
-                        _df_det,
-                        _pd_ex.DataFrame([{
-                            "Numero_Factura": "TOTAL",
-                            "Fecha": "",
-                            "Medio_Pago": "",
-                            "Cliente": "",
-                            "Estado": "",
-                            "Valor": _tot_gral,
-                        }]),
-                    ],
-                    ignore_index=True,
-                )
-                _df_res_export = _pd_ex.concat(
-                    [
-                        _df_res,
-                        _pd_ex.DataFrame([{
-                            "Medio_Pago": "TOTAL VENDIDO / RECAUDADO",
-                            "Facturas": int(_df_det["Numero_Factura"].count()),
-                            "Total_Recaudado": _tot_gral,
-                        }]),
-                    ],
-                    ignore_index=True,
-                )
-
-                _xlsx_bytes = _generar_excel_cuadre_domi(_df_det_export, _df_res_export)
-                st.download_button(
-                    label=f"Descargar Cuadre en Excel (.xlsx) · {_domi_ex}",
-                    data=_xlsx_bytes,
-                    file_name=f"cuadre_{_domi_ex.replace(' ', '_')}_{_hoy_ex}.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    use_container_width=True,
-                    key="dl_cuadre_domi_xlsx_btn",
-                )
-        except Exception as _e_xlsx:
-            st.caption(f"Nota exportación Excel: {_e_xlsx}")
-
-
-    st.markdown("#### 📱 Novedades en Ruta y Envío Rápido por WhatsApp")
-    facturas_lista = [str(x).strip() for x in pedidos_ruta["numero_factura"].tolist() if str(x).strip()]
-    mapa_pedido_fac = {
-        str(r["numero_factura"]).strip(): {
-            "cliente": str(r.get("cliente") or "Cliente sin dato").strip(),
-            "direccion": str(r.get("direccion") or "").strip(),
-            "telefono": str(r.get("telefono") or "").strip(),
-            "fecha_creacion": r.get("fecha_despacho") or r.get("fecha_creacion"),
-        }
-        for _, r in pedidos_ruta.iterrows()
-    }
-
-    nc1, nc2 = st.columns(2)
-    with nc1:
-        fac_nov = st.selectbox(
-            "Factura / Pedido con novedad",
-            options=facturas_lista if facturas_lista else ["SIN-FACTURA"],
-            key=f"fac_nov_{key_turno}",
-        )
-        tipo_nov = st.selectbox(
-            "Tipo de novedad",
-            options=["Droguería cerrada", "Dirección errada", "Cliente no recibe", "Demora en vía", "Otra novedad"],
-            key=f"tipo_nov_{key_turno}",
-        )
-    with nc2:
-        detalle_nov = st.text_input(
-            "Observación / detalle",
-            placeholder="Ej. Cerrado hasta las 2:00 pm",
-            key=f"det_nov_{key_turno}",
-        )
-        if st.button("Registrar Novedad del Turno", key=f"btn_reg_nov_{key_turno}", use_container_width=True):
-            hora_now = datetime.now().strftime("%H:%M")
-            ahora_full = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            ahora_dia = datetime.now().strftime("%Y-%m-%d")
-            info_p = mapa_pedido_fac.get(fac_nov, {})
-            cli_nov = info_p.get("cliente", "Cliente sin dato")
-            dir_nov = info_p.get("direccion", "")
-            tel_nov = info_p.get("telefono", "")
-            dt_ini_nov = _parse_dt(info_p.get("fecha_creacion"))
-            mins_nov = max(0, int((datetime.now() - dt_ini_nov).total_seconds() // 60)) if dt_ini_nov else 0
-            obs_limpia = (detalle_nov or "").strip()
-            texto_nov = f"[{hora_now}] Fac {fac_nov} ({cli_nov}): {tipo_nov}" + (f" - {obs_limpia}" if obs_limpia else "")
-            novedades_turno.append(texto_nov)
-            for fn_nov in (
-                lambda: registrar_novedad_ruta_db(
-                    numero_factura=fac_nov,
-                    cliente=cli_nov,
-                    direccion=dir_nov,
-                    telefono=tel_nov,
-                    domiciliario=domi_activo,
-                    jornada=jornada,
-                    tipo_novedad=tipo_nov,
-                    detalle=obs_limpia,
-                    minutos_transcurridos=mins_nov,
-                    fecha_hora=ahora_full,
-                    fecha_dia=ahora_dia,
-                ),
-                lambda: sincronizar_novedad_a_sheets(
-                    domiciliario=domi_activo,
-                    jornada=jornada,
-                    numero_factura=fac_nov,
-                    cliente=cli_nov,
-                    direccion=dir_nov,
-                    telefono=tel_nov,
-                    tipo_novedad=tipo_nov,
-                    detalle=obs_limpia,
-                    minutos_transcurridos=mins_nov,
-                    fecha_hora=ahora_full,
-                    fecha_dia=ahora_dia,
-                ),
-                lambda: registrar_bitacora_movimiento(
-                    factura=fac_nov,
-                    estacion="domiciliario",
-                    accion="NOVEDAD_RUTA",
-                    detalle=f"Jornada {jornada} | {tipo_nov}: {obs_limpia}",
-                    usuario=usuario_bitacora,
-                    nombre_responsable=responsable_bitacora,
-                ),
-            ):
-                try:
-                    fn_nov()
-                except Exception:
-                    pass
-            st.success("Novedad registrada en el cierre del turno.")
-            st.rerun()
-
-    # Cargar novedades persistidas del turno en SQLite y combinarlas sin duplicados
-    novedades_consolidadas: List[str] = list(novedades_turno)
     try:
-        conn_nv = get_connection()
-        try:
-            rows_nv = conn_nv.execute(
-                f"""SELECT fecha_hora, numero_factura, cliente, tipo_novedad, detalle
-                   FROM novedades_ruta
-                   WHERE TRIM(UPPER(COALESCE(domiciliario, ''))) IN ({domi_placeholders})
-                     AND fecha_dia = date('now', 'localtime')
-                     AND UPPER(COALESCE(jornada, 'AM')) = UPPER(?)
-                   ORDER BY id ASC""",
-                domi_aliases + (jornada,),
-            ).fetchall()
-            for rn in rows_nv:
-                fh_nv = str(rn["fecha_hora"] or "")
-                hhmm = fh_nv[11:16] if len(fh_nv) >= 16 else datetime.now().strftime("%H:%M")
-                det_nv = str(rn["detalle"] or "").strip()
-                txt_db = f"[{hhmm}] Fac {rn['numero_factura']} ({rn['cliente']}): {rn['tipo_novedad']}" + (f" - {det_nv}" if det_nv else "")
-                if txt_db not in novedades_consolidadas:
-                    novedades_consolidadas.append(txt_db)
-        finally:
-            conn_nv.close()
+        _hoy_ex = datetime.now().strftime("%Y-%m-%d")
+        _df_det_ex = pd.DataFrame(relacion_filas) if relacion_filas else pd.DataFrame([{"Factura": "Sin registros"}])
+        _df_res_ex = pd.DataFrame([
+            {"Concepto": "Facturas / Entregadas", "Valor": f"{total_facturas} / {total_entregadas}"},
+            {"Concepto": "Efectivo Recaudado", "Valor": total_efectivo},
+            {"Concepto": "Nequi / Transf.", "Valor": total_nequi_transf},
+            {"Concepto": "Datáfono", "Valor": total_datafono},
+            {"Concepto": "Ya Pagado", "Valor": total_ya_pagado},
+            {"Concepto": "Saldo Pendiente (Abonos)", "Valor": total_saldo_pendiente},
+            {"Concepto": "(-) Compras Externas Efectivo", "Valor": total_gastos_efectivo},
+            {"Concepto": "(=) Efectivo Neto a Entregar", "Valor": efectivo_neto_entregar},
+        ])
+        _xlsx_bytes = _generar_excel_cuadre_domi(_df_det_ex, _df_res_ex)
+        st.download_button(
+            label=f"Descargar Cuadre en Excel (.xlsx) · {domi_activo}",
+            data=_xlsx_bytes,
+            file_name=f"cuadre_{domi_activo.replace(' ', '_')}_{_hoy_ex}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+            key="dl_cuadre_domi_xlsx_btn",
+        )
     except Exception:
         pass
 
-    fecha_hora_cierre = datetime.now().strftime("%Y-%m-%d %H:%M")
-    lineas_nov_msg = (
-        "\n".join([f"  - {item}" for item in novedades_consolidadas])
-        if novedades_consolidadas
-        else "  - Sin novedades registradas"
-    )
-
     mensaje_cierre = "\n".join([
-        "📋 CIERRE DE TURNO - NEXTURA CONTROL",
+        "📋 CUADRE DE CAJA - NEXTURA CONTROL",
         f"• Domiciliario: {domi_activo} | Jornada: {jornada}",
-        f"• Fecha/Hora cierre: {fecha_hora_cierre}",
-        f"• Despachados: {total_despachados} | Entregados: {entregados} | Devueltos: {devueltos} | Pendientes: {pendientes}",
-        f"• Resumen de Recaudo: Efectivo ${total_efectivo:,.0f} | Transferencias/Otros ${total_transf_otros:,.0f} | Total Recaudado ${total_recaudado:,.0f} | Total Devuelto ${total_devuelto_valor:,.0f}",
-        "• Novedades del turno:",
-        lineas_nov_msg,
+        f"• Facturas / Entregadas: {total_facturas} / {total_entregadas}",
+        f"• Efectivo Recaudado: ${total_efectivo:,.0f}",
+        f"• Nequi / Transf.: ${total_nequi_transf:,.0f} | Datáfono: ${total_datafono:,.0f} | Ya Pagado: ${total_ya_pagado:,.0f}",
+        f"• Saldo Pendiente (Abonos): ${total_saldo_pendiente:,.0f}",
+        f"• (-) Compras Externas Efectivo: ${total_gastos_efectivo:,.0f}",
+        f"• (=) Efectivo Neto a Entregar: ${efectivo_neto_entregar:,.0f}",
     ])
+    wa_supervisor_url = f"https://wa.me/573209891038?text={urllib.parse.quote(mensaje_cierre)}"
+    st.link_button("📲 Enviar Cuadre al Supervisor por WhatsApp", url=wa_supervisor_url, use_container_width=True)
 
-    st.text_area(
-        "Mensaje automático para Supervisor (solo lectura)",
-        value=mensaje_cierre,
-        height=210,
-        disabled=True,
-        key=f"msg_wa_lock_{key_turno}",
-    )
 
-    supervisor_tel = "573209891038"
-    wa_supervisor_url = f"https://wa.me/{supervisor_tel}?text={urllib.parse.quote(mensaje_cierre)}"
-    st.link_button(
-        "📲 Enviar Reporte / Novedad al Supervisor por WhatsApp",
-        url=wa_supervisor_url,
-        use_container_width=True,
-    )
+render_estacion_domiciliario = render_estacion_ruta
 
-    hist_df = pedidos_ruta[pedidos_ruta["estado"].isin(["ENTREGADO", "DEVUELTO"])]
-    hist_filas = [r for r in relacion_filas if r["Estado"] in ("ENTREGADO", "DEVUELTO")]
-    with st.expander(f"Historial de Entregas Realizadas Hoy ({len(hist_df)})", expanded=False):
-        if hist_df.empty:
-            st.caption("Aún no hay entregas cerradas en esta ruta.")
-        else:
-            st.dataframe(pd.DataFrame(hist_filas), use_container_width=True, hide_index=True)
 
 def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) -> None:
     import sqlite3
@@ -2298,14 +1915,13 @@ def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) 
                 else:
                     grupos_domi = df_en_ruta_sup.groupby("domiciliario", dropna=False)
                     for domi_nom, df_grp in grupos_domi:
-                        df_ord_sup = _ordenar_entregas_por_cercania(df_grp)
-                        st.caption(f"🛵 **{domi_nom or 'Sin asignar'}** ({len(df_ord_sup)} pendientes)")
-                        cols_vis = [c for c in ["orden_ruta", "numero_factura", "cliente", "direccion", "valor_total", "metodo_pago", "jornada"] if c in df_ord_sup.columns]
+                        st.caption(f"**{domi_nom or 'Sin asignar'}** ({len(df_grp)} pendientes)")
+                        cols_vis = [c for c in ["numero_factura", "cliente", "direccion", "valor_total", "metodo_pago", "jornada"] if c in df_grp.columns]
                         st.dataframe(
-                            df_ord_sup[cols_vis].rename(columns={"orden_ruta": "#", "numero_factura": "Factura", "cliente": "Cliente", "direccion": "Dirección", "valor_total": "Valor", "metodo_pago": "Medio Pago", "jornada": "Jornada"}),
+                            df_grp[cols_vis].rename(columns={"numero_factura": "Factura", "cliente": "Cliente", "direccion": "Dirección", "valor_total": "Valor", "metodo_pago": "Medio Pago", "jornada": "Jornada"}),
                             use_container_width=True,
                             hide_index=True,
-                            height=min(240, 42 + 35 * len(df_ord_sup)),
+                            height=min(240, 42 + 35 * len(df_grp)),
                         )
             else:
                 st.info("No hay pedidos EN_RUTA en este momento.")
@@ -2341,6 +1957,28 @@ def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) 
                 st.dataframe(df_br_dom.iloc[::-1], use_container_width=True, hide_index=True, height=240)
         else:
             st.info("Aún no hay movimientos registrados en `Bitacora_Movimientos`.")
+
+        # 3. Compras Externas / Gastos filtrables
+        st.markdown("**Compras Externas / Gastos registrados (`Gastos_Domicilios`)**")
+        gastos_sup = leer_gastos_domicilios_sheets()
+        if gastos_sup:
+            df_gs = pd.DataFrame(gastos_sup)
+            if domi_sup_sel != "Todos":
+                aliases_sel = {a.upper() for a in obtener_aliases_domiciliario(domi_sup_sel)}
+                aliases_sel.add(domi_sup_sel.strip().upper())
+                mask_g = (
+                    df_gs.get("domiciliario", pd.Series("", index=df_gs.index)).astype(str).str.strip().str.upper().isin(aliases_sel)
+                    | df_gs.get("nombre_responsable", pd.Series("", index=df_gs.index)).astype(str).str.strip().str.upper().isin(aliases_sel)
+                )
+                df_gs = df_gs[mask_g]
+            if resp_sup_sel != "Todos" and "nombre_responsable" in df_gs.columns:
+                df_gs = df_gs[df_gs["nombre_responsable"].astype(str).str.strip() == resp_sup_sel]
+            if df_gs.empty:
+                st.info("No hay compras externas para el filtro seleccionado.")
+            else:
+                st.dataframe(df_gs.iloc[::-1], use_container_width=True, hide_index=True, height=220)
+        else:
+            st.info("Aún no hay compras externas registradas.")
 def normalizar_clave_estacion(clave: str) -> str:
     val = (clave or "").strip().upper()
     alias = {

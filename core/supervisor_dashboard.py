@@ -62,7 +62,8 @@ def cargar_pedidos_unificados_supervisor() -> pd.DataFrame:
     """
     cols_std = [
         "numero_factura", "cliente", "domiciliario", "estado", "metodo_pago",
-        "valor_total", "total_unidades", "fecha_creacion", "fecha_despacho",
+        "valor_total", "valor_abonado", "saldo_pendiente",
+        "total_unidades", "fecha_creacion", "fecha_despacho",
         "fecha_entrega", "jornada",
     ]
     df_sql = pd.DataFrame()
@@ -92,6 +93,8 @@ def cargar_pedidos_unificados_supervisor() -> pd.DataFrame:
                 col_fec = next((c for c in df_sh.columns if str(c).strip().lower() in ("fecha", "fecha_creacion")), None)
                 col_ent = next((c for c in df_sh.columns if str(c).strip().lower() in ("fecha entrega", "fecha_entrega")), None)
                 col_jor = next((c for c in df_sh.columns if str(c).strip().lower() == "jornada"), None)
+                col_abo = next((c for c in df_sh.columns if str(c).strip().lower() in ("valor abonado", "valor_abonado")), None)
+                col_sal = next((c for c in df_sh.columns if str(c).strip().lower() in ("saldo pendiente", "saldo_pendiente")), None)
 
                 df_sh_norm = pd.DataFrame({
                     "numero_factura": df_sh[col_fac] if col_fac else "",
@@ -100,6 +103,8 @@ def cargar_pedidos_unificados_supervisor() -> pd.DataFrame:
                     "estado": df_sh[col_est] if col_est else "FACTURADO",
                     "metodo_pago": df_sh[col_mp] if col_mp else "EFECTIVO",
                     "valor_total": _num(df_sh[col_val]) if col_val else 0.0,
+                    "valor_abonado": _num(df_sh[col_abo]) if col_abo else 0.0,
+                    "saldo_pendiente": _num(df_sh[col_sal]) if col_sal else 0.0,
                     "total_unidades": pd.to_numeric(df_sh[col_und], errors="coerce").fillna(0).astype(int) if col_und else 0,
                     "fecha_creacion": df_sh[col_fec] if col_fec else "",
                     "fecha_despacho": "",
@@ -115,11 +120,13 @@ def cargar_pedidos_unificados_supervisor() -> pd.DataFrame:
             tmp = df_part.copy()
             for c in cols_std:
                 if c not in tmp.columns:
-                    tmp[c] = "" if c not in ("valor_total", "total_unidades") else 0
+                    tmp[c] = "" if c not in ("valor_total", "valor_abonado", "saldo_pendiente", "total_unidades") else 0
             tmp["numero_factura"] = tmp["numero_factura"].astype(str).str.strip().str.upper()
             tmp = tmp[tmp["numero_factura"] != ""]
             tmp["estado"] = tmp["estado"].apply(_normalizar_estado_pedido)
             tmp["valor_total"] = _num(tmp["valor_total"])
+            tmp["valor_abonado"] = _num(tmp["valor_abonado"])
+            tmp["saldo_pendiente"] = _num(tmp["saldo_pendiente"])
             tmp["jornada"] = tmp["jornada"].apply(_normalizar_jornada_limpia)
             frames.append(tmp[cols_std])
 
@@ -823,13 +830,45 @@ def _render_analitica_domiciliarios_supervisor(
         df_ped["_estado_up"] = df_ped.get("estado", pd.Series("", index=df_ped.index)).apply(_normalizar_estado_pedido)
         df_ped["_mp_up"] = df_ped.get("metodo_pago", pd.Series("", index=df_ped.index)).astype(str).str.strip().str.upper()
         df_ped["_val"] = pd.to_numeric(df_ped.get("valor_total", 0.0), errors="coerce").fillna(0.0)
+        df_ped["_abono"] = pd.to_numeric(df_ped.get("valor_abonado", 0.0), errors="coerce").fillna(0.0)
+        df_ped["_saldo"] = pd.to_numeric(df_ped.get("saldo_pendiente", 0.0), errors="coerce").fillna(0.0)
 
         col_ini = "fecha_despacho" if "fecha_despacho" in df_ped.columns else "fecha_creacion"
         dt_ini = pd.to_datetime(df_ped.get(col_ini, ""), errors="coerce")
         dt_fin = pd.to_datetime(df_ped.get("fecha_entrega", ""), errors="coerce")
         df_ped["_dur_seg"] = (dt_fin - dt_ini).dt.total_seconds()
     else:
-        df_ped = pd.DataFrame(columns=["_domi_std", "_estado_up", "_mp_up", "_val", "_dur_seg"])
+        df_ped = pd.DataFrame(columns=["_domi_std", "_estado_up", "_mp_up", "_val", "_abono", "_saldo", "_dur_seg"])
+
+    # Cargar Compras Externas / Gastos desde Sheets (con respaldo SQLite)
+    df_gastos = pd.DataFrame()
+    try:
+        recs_g = sheets_sync.leer_gastos_domicilios_sheets()
+        if recs_g:
+            df_gastos = pd.DataFrame(recs_g)
+    except Exception:
+        df_gastos = pd.DataFrame()
+
+    if df_gastos.empty:
+        db_main = Path("data/nextura_control.db")
+        if db_main.exists():
+            try:
+                conn_g = sqlite3.connect(db_main)
+                df_gastos = pd.read_sql_query("SELECT * FROM gastos_domicilios", conn_g)
+                conn_g.close()
+            except Exception:
+                df_gastos = pd.DataFrame()
+
+    if not df_gastos.empty:
+        df_gastos = df_gastos.copy()
+        if jornada_sel in ("AM", "PM") and "jornada" in df_gastos.columns:
+            df_gastos = df_gastos[df_gastos["jornada"].apply(_normalizar_jornada_limpia) == jornada_sel]
+        col_resp_g = "nombre_responsable" if "nombre_responsable" in df_gastos.columns else "domiciliario"
+        df_gastos["_domi_g"] = df_gastos.get(col_resp_g, pd.Series("", index=df_gastos.index)).apply(
+            lambda v: _normalizar_domi_sup(v, usuarios_map)
+        )
+        df_gastos["_val_g"] = pd.to_numeric(df_gastos.get("valor", 0.0), errors="coerce").fillna(0.0)
+        df_gastos["_mp_g"] = df_gastos.get("medio_pago", pd.Series("EFECTIVO", index=df_gastos.index)).astype(str).str.strip().str.upper()
 
     perfiles = list(perfiles_base)
     if not df_ped.empty:
@@ -862,56 +901,96 @@ def _render_analitica_domiciliarios_supervisor(
         if not durs_valid.empty:
             durs_global.extend(durs_valid.tolist())
 
-        efectivo = float(ent_df[ent_df["_mp_up"].str.contains("EFECTIVO", na=False)]["_val"].sum()) if not ent_df.empty else 0.0
-        nequi_tr = float(
-            ent_df[ent_df["_mp_up"].str.contains("NEQUI|TRANSFER|DAVIPLATA|BANCOLOMBIA", regex=True, na=False)]["_val"].sum()
-        ) if not ent_df.empty else 0.0
-        ya_pag = float(ent_df[ent_df["_mp_up"].str.contains("YA PAGADO|ANTICIPADO", regex=True, na=False)]["_val"].sum()) if not ent_df.empty else 0.0
-        dataf = float(ent_df[ent_df["_mp_up"].str.contains("DATAFONO|DATÁFONO", regex=True, na=False)]["_val"].sum()) if not ent_df.empty else 0.0
-        tot_rec = float(ent_df["_val"].sum()) if not ent_df.empty else 0.0
+        efectivo = 0.0
+        nequi_tr = 0.0
+        ya_pag = 0.0
+        dataf = 0.0
+        saldo_pend = 0.0
+        if not ent_df.empty:
+            for _, er in ent_df.iterrows():
+                mp_up = str(er.get("_mp_up") or "").upper()
+                val_tot = float(er.get("_val") or 0.0)
+                ab_val = float(er.get("_abono") or 0.0)
+                sal_val = float(er.get("_saldo") or 0.0)
+                if "ABONO" in mp_up:
+                    rec_m = ab_val if ab_val > 0 else max(0.0, val_tot - sal_val)
+                    saldo_pend += sal_val
+                    if "NEQUI" in mp_up or "TRANSF" in mp_up:
+                        nequi_tr += rec_m
+                    elif "DATAFONO" in mp_up or "DATÁFONO" in mp_up:
+                        dataf += rec_m
+                    else:
+                        efectivo += rec_m
+                elif "EFECTIVO" in mp_up:
+                    efectivo += val_tot
+                elif any(k in mp_up for k in ("NEQUI", "TRANSFER", "DAVIPLATA", "BANCOLOMBIA")):
+                    nequi_tr += val_tot
+                elif "YA PAGADO" in mp_up or "ANTICIPADO" in mp_up:
+                    ya_pag += val_tot
+                elif "DATAFONO" in mp_up or "DATÁFONO" in mp_up:
+                    dataf += val_tot
+                else:
+                    efectivo += val_tot
+
+        gastos_tot = 0.0
+        gastos_efec = 0.0
+        if not df_gastos.empty:
+            g_sub = df_gastos[df_gastos["_domi_g"] == perfil]
+            if not g_sub.empty:
+                gastos_tot = float(g_sub["_val_g"].sum())
+                gastos_efec = float(g_sub[g_sub["_mp_g"].str.contains("EFECTIVO", na=False)]["_val_g"].sum())
+
+        efec_neto = efectivo - gastos_efec
+        tot_rec = efectivo + nequi_tr + ya_pag + dataf
 
         filas.append({
             "Domiciliario": perfil,
             "Bolsas": bolsas,
             "Entregadas": entregadas,
             "Devoluciones": devoluciones,
-            "Tiempo Promedio": t_prom,
             "Efectivo": efectivo,
             "Nequi / Transf.": nequi_tr,
-            "Ya Pagado": ya_pag,
             "Datáfono": dataf,
+            "Ya Pagado": ya_pag,
+            "Saldo Pendiente": saldo_pend,
+            "Compras Externas": gastos_tot,
+            "Efectivo Neto": efec_neto,
             "Total Recaudado": tot_rec,
         })
 
     df_domis_res = pd.DataFrame(filas)
-    prom_global = _fmt_duracion_prom(sum(durs_global) / len(durs_global)) if durs_global else "—"
     total_row_domi = {
         "Domiciliario": "Consolidado General",
         "Bolsas": int(df_domis_res["Bolsas"].sum()) if not df_domis_res.empty else 0,
         "Entregadas": int(df_domis_res["Entregadas"].sum()) if not df_domis_res.empty else 0,
         "Devoluciones": int(df_domis_res["Devoluciones"].sum()) if not df_domis_res.empty else 0,
-        "Tiempo Promedio": prom_global,
         "Efectivo": float(df_domis_res["Efectivo"].sum()) if not df_domis_res.empty else 0.0,
         "Nequi / Transf.": float(df_domis_res["Nequi / Transf."].sum()) if not df_domis_res.empty else 0.0,
-        "Ya Pagado": float(df_domis_res["Ya Pagado"].sum()) if not df_domis_res.empty else 0.0,
         "Datáfono": float(df_domis_res["Datáfono"].sum()) if not df_domis_res.empty else 0.0,
+        "Ya Pagado": float(df_domis_res["Ya Pagado"].sum()) if not df_domis_res.empty else 0.0,
+        "Saldo Pendiente": float(df_domis_res["Saldo Pendiente"].sum()) if not df_domis_res.empty else 0.0,
+        "Compras Externas": float(df_domis_res["Compras Externas"].sum()) if not df_domis_res.empty else 0.0,
+        "Efectivo Neto": float(df_domis_res["Efectivo Neto"].sum()) if not df_domis_res.empty else 0.0,
         "Total Recaudado": float(df_domis_res["Total Recaudado"].sum()) if not df_domis_res.empty else 0.0,
     }
 
     cols_domi = [
-        "Domiciliario", "Bolsas", "Entregadas", "Devoluciones", "Tiempo Promedio",
-        "Efectivo", "Nequi / Transf.", "Ya Pagado", "Datáfono", "Total Recaudado",
+        "Domiciliario", "Bolsas", "Entregadas", "Devoluciones",
+        "Efectivo", "Nequi / Transf.", "Datáfono", "Ya Pagado",
+        "Saldo Pendiente", "Compras Externas", "Efectivo Neto", "Total Recaudado",
     ]
     fmt_domi = {
         "Domiciliario": "text",
         "Bolsas": "int",
         "Entregadas": "int",
         "Devoluciones": "int",
-        "Tiempo Promedio": "text",
         "Efectivo": "money",
         "Nequi / Transf.": "money",
-        "Ya Pagado": "money",
         "Datáfono": "money",
+        "Ya Pagado": "money",
+        "Saldo Pendiente": "money",
+        "Compras Externas": "money",
+        "Efectivo Neto": "money",
         "Total Recaudado": "money",
     }
     st.markdown(
