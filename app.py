@@ -66,13 +66,13 @@ st.markdown(
 
         /* Fondo corporativo claro y descansado */
         .stApp, [data-testid="stAppViewContainer"] {
-            background-color: #F8FAFC;
-            color: #0B1C2D;
+            background-color: #F4F7FA;
+            color: #0F172A;
         }
 
         /* Centrado elegante y respiro visual en escritorio y móvil */
         .block-container {
-            max-width: 1040px;
+            max-width: 1080px;
             padding-top: 1.4rem;
             padding-bottom: 3rem;
             margin: 0 auto;
@@ -89,45 +89,45 @@ st.markdown(
         /* Tarjetas limpias para bloques operativos */
         div[data-testid="stVerticalBlockBorderWrapper"] {
             border-radius: 12px;
-            border: 1px solid #E2E8F0;
+            border: 1px solid #CBD5E1;
             background: #FFFFFF;
-            padding: 18px 20px;
-            box-shadow: 0 2px 10px rgba(9, 41, 62, 0.05);
-            margin-bottom: 1rem;
+            padding: 20px 22px;
+            box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+            margin-bottom: 1.1rem;
         }
 
         /* Métricas limpias y legibles */
         div[data-testid="stMetric"] {
-            background: #F8FAFC;
-            border: 1px solid #E2E8F0;
+            background: #F4F7FA;
+            border: 1px solid #CBD5E1;
             border-radius: 10px;
-            padding: 10px 14px;
+            padding: 12px 16px;
         }
         div[data-testid="stMetric"] label {
-            color: #475569;
+            color: #1E293B;
             font-weight: 600;
-            font-size: 0.78rem;
+            font-size: 0.84rem;
         }
         div[data-testid="stMetricValue"] {
-            color: #0B1C2D;
+            color: #0F172A;
             font-weight: 700;
         }
 
-        /* Botón principal con acento ejecutivo */
+        /* Botón principal con acento azul amable */
         .stButton > button[kind="primary"],
         div[data-testid="stFormSubmitButton"] > button[kind="primary"] {
-            background: #1F6AFF;
+            background: #1D4ED8;
             color: #FFFFFF;
             border: none;
             border-radius: 9px;
             font-weight: 600;
-            padding: 0.6rem 1.3rem;
+            padding: 0.62rem 1.35rem;
             transition: background-color 0.15s ease, transform 0.12s ease;
         }
 
         .stButton > button[kind="primary"]:hover,
         div[data-testid="stFormSubmitButton"] > button[kind="primary"]:hover {
-            background: #09293E;
+            background: #1F6AFF;
             transform: translateY(-1px);
         }
 
@@ -137,17 +137,25 @@ st.markdown(
             border-radius: 9px;
             border-color: #CBD5E1;
             background-color: #FFFFFF;
+            color: #0F172A;
+        }
+
+        /* Etiquetas de filtros legibles */
+        div[data-testid="stWidgetLabel"] label p {
+            color: #1E293B;
+            font-weight: 600;
+            font-size: 0.88rem;
         }
 
         /* Badge visual para estación activa */
         .station-badge {
             display: inline-block;
-            background: rgba(31, 106, 255, 0.09);
-            color: #09293E;
-            border: 1px solid rgba(31, 106, 255, 0.28);
+            background: rgba(29, 78, 216, 0.09);
+            color: #1D4ED8;
+            border: 1px solid rgba(29, 78, 216, 0.28);
             border-radius: 6px;
-            padding: 2px 10px;
-            font-size: 0.84rem;
+            padding: 3px 11px;
+            font-size: 0.86rem;
             font-weight: 600;
         }
     </style>
@@ -345,9 +353,9 @@ def _render_encabezado_estacion():
                     cerrar_sesion()
                     st.rerun()
 
-    # Si es Administrador, permitir conmutador rápido de estación sin números
-    if rol == "admin":
-        with st.expander("Tablero de Control del Supervisor", expanded=True):
+    # Evitar duplicar el tablero cuando ya se está en SUPERVISION_GENERAL
+    if rol == "admin" and est_key != "SUPERVISION_GENERAL":
+        with st.expander("Tablero de Control del Supervisor", expanded=False):
             render_tablero_supervisor()
     if False:
         with st.container(border=True):

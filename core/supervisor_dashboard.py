@@ -283,12 +283,12 @@ def _normalizar_jornada_limpia(val) -> str:
 
 def _tabla_ejecutiva_html(df: pd.DataFrame, cols: list[str], fmt_map: dict[str, str], total_row=None) -> str:
     ths = "".join(
-        f"<th style='padding:8px 10px;text-align:{'left' if i == 0 else 'right'};font-weight:600;font-size:0.78rem;letter-spacing:0.02em;'>{c}</th>"
+        f"<th style='padding:10px 12px;text-align:{'left' if i == 0 else 'right'};font-weight:700;font-size:0.82rem;letter-spacing:0.01em;border-bottom:2px solid #CBD5E1;'>{c}</th>"
         for i, c in enumerate(cols)
     )
     trs = []
     for r_idx, (_, row) in enumerate(df.iterrows()):
-        bg = "#FFFFFF" if r_idx % 2 == 0 else "#F8FAFC"
+        bg = "#FFFFFF" if r_idx % 2 == 0 else "#F4F7FA"
         tds = []
         for c_idx, c in enumerate(cols):
             val = row[c]
@@ -303,7 +303,7 @@ def _tabla_ejecutiva_html(df: pd.DataFrame, cols: list[str], fmt_map: dict[str, 
                 txt = str(val)
                 align = "left" if c_idx == 0 else "right"
             tds.append(
-                f"<td style='padding:7px 10px;text-align:{align};font-size:0.82rem;color:#0B1C2D;border-bottom:1px solid #E2E8F0;'>{txt}</td>"
+                f"<td style='padding:10px 12px;text-align:{align};font-size:0.88rem;color:#0F172A;border-bottom:1px solid #CBD5E1;'>{txt}</td>"
             )
         trs.append(f"<tr style='background:{bg};'>{''.join(tds)}</tr>")
 
@@ -322,14 +322,14 @@ def _tabla_ejecutiva_html(df: pd.DataFrame, cols: list[str], fmt_map: dict[str, 
                 txt = str(val)
                 align = "left" if c_idx == 0 else "right"
             t_tds.append(
-                f"<td style='padding:8px 10px;text-align:{align};font-size:0.82rem;font-weight:700;color:#09293E;background:#EEF2F6;border-top:1.5px solid #CBD5E1;'>{txt}</td>"
+                f"<td style='padding:11px 12px;text-align:{align};font-size:0.88rem;font-weight:700;color:#0F172A;background:#E8EEF5;border-top:2px solid #94A3B8;'>{txt}</td>"
             )
         trs.append(f"<tr>{''.join(t_tds)}</tr>")
 
     return (
-        "<div style='border:1px solid #E2E8F0;border-radius:10px;overflow-x:auto;margin-top:8px;margin-bottom:8px;background:#FFFFFF;'>"
+        "<div style='border:1px solid #CBD5E1;border-radius:10px;overflow-x:auto;margin-top:10px;margin-bottom:10px;background:#FFFFFF;'>"
         "<table style='width:100%;border-collapse:collapse;font-family:inherit;white-space:nowrap;'>"
-        f"<thead><tr style='background:#09293E;color:#FFFFFF;'>{ths}</tr></thead>"
+        f"<thead><tr style='background:#EFF4FA;color:#1E293B;'>{ths}</tr></thead>"
         f"<tbody>{''.join(trs)}</tbody>"
         "</table></div>"
     )
