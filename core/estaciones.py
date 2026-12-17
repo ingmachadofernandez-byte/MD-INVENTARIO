@@ -1766,90 +1766,10 @@ def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) 
     _render_seguimiento_vivo_domiciliarios_supervisor(jornada_sup_f, domi_filtro=domi_sup_f)
 
     st.divider()
-    tab_adm, tab_bit, tab_rutas = st.tabs([
-        "Usuarios y Módulos",
+    tab_bit, tab_rutas = st.tabs([
         "Trazabilidad por Responsable",
         "Rutas y Domiciliarios",
     ])
-
-    with tab_adm:
-        st.markdown("#### Gestión de Usuarios y Módulos (Google Sheets)")
-        col_u_new, col_u_list = st.columns([1.1, 1.4])
-
-        with col_u_new:
-            st.markdown("**Crear nuevo usuario**")
-            with st.form("form_crear_usuario_sup", clear_on_submit=True):
-                n_usr = st.text_input("Usuario *", placeholder="Ej: empaque2")
-                n_pwd = st.text_input("Contraseña *", type="password", placeholder="••••••••")
-                n_nom = st.text_input("Nombre completo *", placeholder="Ej: Laura Pérez")
-                n_est = st.selectbox(
-                    "Estación asignada *",
-                    ["facturacion", "preparacion", "empaque", "domiciliario", "cierre", "supervisor"],
-                )
-                n_emp = st.text_input("Empresa", value="Distribuciones M&D")
-                n_act = st.selectbox("Activo", ["SI", "NO"], index=0)
-                if st.form_submit_button("➕ Guardar Usuario en Sheets", type="primary", use_container_width=True):
-                    ok_cu, msg_cu = crear_usuario_sheets(
-                        usuario=n_usr,
-                        password=n_pwd,
-                        nombre_completo=n_nom,
-                        estacion=n_est,
-                        activo=n_act,
-                        empresa=n_emp,
-                    )
-                    if ok_cu:
-                        st.success(msg_cu)
-                        st.rerun()
-                    else:
-                        st.error(msg_cu)
-
-        with col_u_list:
-            st.markdown("**Activar / Desactivar usuarios**")
-            lista_usrs = leer_usuarios_sheets()
-            if lista_usrs:
-                df_usrs = pd.DataFrame(lista_usrs)[["usuario", "nombre_completo", "estacion", "activo", "empresa"]]
-                st.dataframe(df_usrs, use_container_width=True, hide_index=True, height=195)
-                c_sel_u, c_btn_on, c_btn_off = st.columns([2, 1, 1])
-                with c_sel_u:
-                    usr_sel = st.selectbox(
-                        "Usuario a modificar",
-                        [u["usuario"] for u in lista_usrs],
-                        key="sup_usr_toggle_sel",
-                    )
-                with c_btn_on:
-                    if st.button("✅ Activar", key="sup_btn_usr_on", use_container_width=True):
-                        ok_u, msg_u = actualizar_estado_usuario_sheets(usr_sel, "SI")
-                        st.success(msg_u) if ok_u else st.error(msg_u)
-                        if ok_u:
-                            st.rerun()
-                with c_btn_off:
-                    if st.button("⛔ Desactivar", key="sup_btn_usr_off", use_container_width=True):
-                        ok_u, msg_u = actualizar_estado_usuario_sheets(usr_sel, "NO")
-                        st.success(msg_u) if ok_u else st.error(msg_u)
-                        if ok_u:
-                            st.rerun()
-            else:
-                st.info("No hay usuarios cargados en Google Sheets o sin conexión.")
-
-        st.markdown("---")
-        st.markdown("**Habilitar / Deshabilitar módulos (`Config_Modulos`)**")
-        lista_mods = leer_config_modulos_sheets()
-        if lista_mods:
-            cols_mod = st.columns(3)
-            for idx_m, mod in enumerate(lista_mods):
-                with cols_mod[idx_m % 3]:
-                    esta_hab = mod["habilitado"] == "SI"
-                    estado_lbl = "🟢 SI" if esta_hab else "🔴 NO"
-                    st.caption(f"**{mod['nombre_visible']}** (`{mod['modulo_key']}`): {estado_lbl}")
-                    nuevo_val = "NO" if esta_hab else "SI"
-                    btn_txt = "Deshabilitar" if esta_hab else "Habilitar"
-                    if st.button(btn_txt, key=f"sup_mod_tog_{mod['modulo_key']}", use_container_width=True):
-                        ok_m, msg_m = actualizar_estado_modulo_sheets(mod["modulo_key"], nuevo_val)
-                        st.success(msg_m) if ok_m else st.error(msg_m)
-                        if ok_m:
-                            st.rerun()
-        else:
-            st.info("No se encontró configuración de módulos en Google Sheets.")
 
     with tab_bit:
         st.markdown("#### Productividad y Bitácora de Movimientos por Responsable")
