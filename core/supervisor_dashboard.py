@@ -573,7 +573,7 @@ def _fmt_duracion_prom(segundos: float) -> str:
     return f"{segs}s"
 
 
-def _normalizar_domi_sup(val, usuarios_map: dict | None = None) -> str:
+def _normalizar_domi_sup(val, usuarios_map=None) -> str:
     clean = " ".join(str(val or "").strip().upper().split())
     if not clean:
         return "Sin asignar"
