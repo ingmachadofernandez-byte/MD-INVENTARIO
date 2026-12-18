@@ -65,9 +65,13 @@ st.markdown(
         }
 
         /* Fondo corporativo claro y descansado */
-        .stApp, [data-testid="stAppViewContainer"] {
-            background-color: #F4F7FA;
-            color: #0F172A;
+        .stApp, [data-testid="stAppViewContainer"], [data-testid="stHeader"] {
+            background-color: #F4F7FA !important;
+            color: #0F172A !important;
+        }
+        header[data-testid="stHeader"] {
+            background-color: #F4F7FA !important;
+            border-bottom: 1px solid #E2E8F0;
         }
 
         /* Centrado elegante y respiro visual en escritorio y móvil */
@@ -86,70 +90,140 @@ st.markdown(
             }
         }
 
+        /* Títulos y textos legibles en alto contraste */
+        h1, h2, h3, h4, h5, h6, .stMarkdown p, [data-testid="stCaptionContainer"] p {
+            color: #0F172A;
+        }
+
         /* Tarjetas limpias para bloques operativos */
         div[data-testid="stVerticalBlockBorderWrapper"] {
             border-radius: 12px;
             border: 1px solid #CBD5E1;
-            background: #FFFFFF;
+            background: #FFFFFF !important;
             padding: 20px 22px;
             box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
             margin-bottom: 1.1rem;
         }
 
-        /* Métricas limpias y legibles */
+        /* Métricas limpias, legibles y sin truncamiento */
         div[data-testid="stMetric"] {
-            background: #F4F7FA;
+            background: #FFFFFF !important;
             border: 1px solid #CBD5E1;
             border-radius: 10px;
             padding: 12px 16px;
         }
-        div[data-testid="stMetric"] label {
-            color: #1E293B;
+        div[data-testid="stMetric"] label,
+        div[data-testid="stMetricLabel"] p {
+            color: #1E293B !important;
             font-weight: 600;
-            font-size: 0.84rem;
+            font-size: 0.88rem !important;
+            white-space: normal !important;
         }
-        div[data-testid="stMetricValue"] {
-            color: #0F172A;
+        div[data-testid="stMetricValue"],
+        div[data-testid="stMetricValue"] > div {
+            color: #0F172A !important;
             font-weight: 700;
+            font-size: clamp(1.1rem, 2.2vw, 1.48rem) !important;
+            white-space: normal !important;
+            overflow: visible !important;
+            text-overflow: unset !important;
+            word-break: break-word;
+            line-height: 1.2;
         }
 
-        /* Botón principal con acento azul amable */
-        .stButton > button[kind="primary"],
-        div[data-testid="stFormSubmitButton"] > button[kind="primary"] {
-            background: #1D4ED8;
-            color: #FFFFFF;
-            border: none;
+        /* Botones amplios y legibles para uso en ruta */
+        .stButton > button,
+        div[data-testid="stFormSubmitButton"] > button,
+        div[data-testid="stDownloadButton"] > button,
+        div[data-testid="stLinkButton"] > a {
+            min-height: 44px;
+            font-size: 0.98rem !important;
             border-radius: 9px;
             font-weight: 600;
-            padding: 0.62rem 1.35rem;
+        }
+        .stButton > button[kind="primary"],
+        div[data-testid="stFormSubmitButton"] > button[kind="primary"] {
+            background: #1D4ED8 !important;
+            color: #FFFFFF !important;
+            border: none;
+            padding: 0.65rem 1.35rem;
             transition: background-color 0.15s ease, transform 0.12s ease;
+        }
+        .stButton > button[kind="primary"] p,
+        div[data-testid="stFormSubmitButton"] > button[kind="primary"] p {
+            color: #FFFFFF !important;
+        }
+        .stButton > button[kind="secondary"],
+        div[data-testid="stDownloadButton"] > button {
+            background: #FFFFFF !important;
+            color: #0F172A !important;
+            border: 1.5px solid #94A3B8 !important;
         }
 
         .stButton > button[kind="primary"]:hover,
         div[data-testid="stFormSubmitButton"] > button[kind="primary"]:hover {
-            background: #1F6AFF;
+            background: #1F6AFF !important;
             transform: translateY(-1px);
         }
 
-        /* Inputs, TextAreas y Selects estilizados */
+        /* Inputs, TextAreas y Selects uniformes sin fondos negros */
         div[data-baseweb="input"] > div,
         div[data-baseweb="textarea"] > div,
         div[data-baseweb="select"] > div {
-            border-radius: 9px;
-            border-color: #CBD5E1;
-            background-color: #FFFFFF;
-            color: #0F172A;
+            border-radius: 9px !important;
+            border: 1.5px solid #94A3B8 !important;
+            background-color: #FFFFFF !important;
+            color: #0F172A !important;
         }
-        div[data-baseweb="textarea"] textarea {
+        div[data-baseweb="input"] input,
+        div[data-baseweb="textarea"] textarea,
+        div[data-baseweb="select"] span,
+        div[data-baseweb="select"] div {
             color: #0F172A !important;
             background-color: #FFFFFF !important;
+            -webkit-text-fill-color: #0F172A !important;
+            font-size: 1rem !important;
+        }
+        div[data-baseweb="input"] input::placeholder,
+        div[data-baseweb="textarea"] textarea::placeholder {
+            color: #64748B !important;
+            -webkit-text-fill-color: #64748B !important;
+            opacity: 1 !important;
+        }
+        ul[data-baseweb="menu"],
+        div[data-baseweb="popover"] > div {
+            background-color: #FFFFFF !important;
+            color: #0F172A !important;
+            border: 1px solid #CBD5E1 !important;
+        }
+        ul[data-baseweb="menu"] li {
+            color: #0F172A !important;
+            font-size: 0.98rem !important;
         }
 
-        /* Etiquetas de filtros legibles */
-        div[data-testid="stWidgetLabel"] label p {
+        /* Expanders y Pestañas claros */
+        details[data-testid="stExpander"],
+        div[data-testid="stExpander"] {
+            background-color: #FFFFFF !important;
+            border: 1px solid #CBD5E1 !important;
+            border-radius: 10px !important;
+        }
+        .stTabs [data-baseweb="tab"] {
+            background-color: #FFFFFF;
             color: #1E293B;
+            font-size: 0.95rem;
             font-weight: 600;
-            font-size: 0.88rem;
+        }
+        .stTabs [aria-selected="true"] {
+            color: #1D4ED8 !important;
+            border-bottom-color: #1D4ED8 !important;
+        }
+
+        /* Etiquetas de filtros legibles y amplias */
+        div[data-testid="stWidgetLabel"] label p {
+            color: #0F172A !important;
+            font-weight: 600;
+            font-size: 0.95rem !important;
         }
 
         /* Badge visual para estación activa */

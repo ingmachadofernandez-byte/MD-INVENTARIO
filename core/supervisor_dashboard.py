@@ -480,16 +480,25 @@ def render_tablero_supervisor():
         <style>
         .nx-sup-kpi {
             background: #FFFFFF;
-            border: 1px solid #E2E8F0;
+            border: 1px solid #CBD5E1;
             border-top: 3px solid #09293E;
             border-radius: 10px;
-            padding: 12px 14px;
+            padding: 14px 16px;
         }
         .nx-sup-kpi.blue { border-top-color: #1F6AFF; }
         .nx-sup-kpi.mint { border-top-color: #2FD1A2; }
-        .nx-sup-lbl { font-size: 0.78rem; color: #475569; font-weight: 600; }
-        .nx-sup-val { font-size: 1.38rem; font-weight: 700; color: #0B1C2D; line-height: 1.2; margin-top: 4px; }
-        .nx-sup-sub { font-size: 0.74rem; color: #64748B; margin-top: 4px; }
+        .nx-sup-lbl { font-size: 0.84rem; color: #334155; font-weight: 600; white-space: normal; }
+        .nx-sup-val {
+            font-size: clamp(1.08rem, 2vw, 1.38rem);
+            font-weight: 700;
+            color: #0F172A;
+            line-height: 1.25;
+            margin-top: 4px;
+            white-space: normal;
+            word-break: break-word;
+            overflow: visible;
+        }
+        .nx-sup-sub { font-size: 0.8rem; color: #475569; margin-top: 4px; white-space: normal; }
         </style>
         """,
         unsafe_allow_html=True,
@@ -912,40 +921,40 @@ def _render_carga_pool_facturas_supervisor() -> None:
     with c_p2:
         est_pool = st.selectbox("Estado inicial", ["POR_TOMAR", "DISPONIBLE", "FACTURADO"], index=0, key="sup_pool_estado")
 
-    def _guardar_en_pool(items: list[tuple[str, float]]) -> int:
+    def _guardar_en_pool(items: list[tuple[str, float]]) -> dict:
         ahora_p = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         db_main = Path("data/nextura_control.db")
         conn_p = sqlite3.connect(db_main)
         cargadas = 0
+        omitidas: list[str] = []
+        vistas_lote: set[str] = set()
+        sync_ok = True
+        sync_errs: list[str] = []
         try:
             for fac_p, val_p in items:
                 fac_clean = str(fac_p or "").strip().upper()
                 if not fac_clean:
                     continue
+                if fac_clean in vistas_lote:
+                    omitidas.append(fac_clean)
+                    continue
+                vistas_lote.add(fac_clean)
+
                 ex = conn_p.execute("SELECT estado FROM pedidos WHERE numero_factura = ?", (fac_clean,)).fetchone()
                 if ex:
-                    if str(ex[0] or "").upper() not in ("ENTREGADO", "EN_RUTA"):
-                        if val_p > 0:
-                            conn_p.execute(
-                                "UPDATE pedidos SET estado = ?, jornada = ?, valor_total = ?, domiciliario = '' WHERE numero_factura = ?",
-                                (est_pool, jor_pool, float(val_p), fac_clean),
-                            )
-                        else:
-                            conn_p.execute(
-                                "UPDATE pedidos SET estado = ?, jornada = ?, domiciliario = '' WHERE numero_factura = ?",
-                                (est_pool, jor_pool, fac_clean),
-                            )
-                else:
-                    conn_p.execute(
-                        """INSERT INTO pedidos (
-                            numero_factura, cliente, direccion, telefono, estado, oleada,
-                            domiciliario, jornada, fecha_creacion, usuario_creacion,
-                            total_unidades, valor_total, metodo_pago
-                        ) VALUES (?, 'Por asignar', '', '', ?, ?, '', ?, ?, ?, 1, ?, 'Efectivo')""",
-                        (fac_clean, est_pool, jor_pool, jor_pool, ahora_p, usuario_sup, float(val_p)),
-                    )
+                    omitidas.append(fac_clean)
+                    continue
+
+                conn_p.execute(
+                    """INSERT INTO pedidos (
+                        numero_factura, cliente, direccion, telefono, estado, oleada,
+                        domiciliario, jornada, fecha_creacion, usuario_creacion,
+                        total_unidades, valor_total, metodo_pago
+                    ) VALUES (?, 'Por asignar', '', '', ?, ?, '', ?, ?, ?, 1, ?, 'Efectivo')""",
+                    (fac_clean, est_pool, jor_pool, jor_pool, ahora_p, usuario_sup, float(val_p)),
+                )
                 try:
-                    sheets_sync.sincronizar_factura_a_sheets(
+                    ok_s, msg_s = sheets_sync.sincronizar_factura_a_sheets(
                         numero_factura=fac_clean,
                         cliente="Por asignar",
                         despacho=jor_pool,
@@ -958,6 +967,9 @@ def _render_carga_pool_facturas_supervisor() -> None:
                         jornada=jor_pool,
                         responsable=resp_sup,
                     )
+                    if not ok_s:
+                        sync_ok = False
+                        sync_errs.append(str(msg_s or "Error de sincronización"))
                     sheets_sync.registrar_bitacora_movimiento(
                         factura=fac_clean,
                         estacion="supervisor",
@@ -966,8 +978,9 @@ def _render_carga_pool_facturas_supervisor() -> None:
                         usuario=usuario_sup,
                         nombre_responsable=resp_sup,
                     )
-                except Exception:
-                    pass
+                except Exception as exc_s:
+                    sync_ok = False
+                    sync_errs.append(str(exc_s))
                 cargadas += 1
             conn_p.commit()
         finally:
@@ -976,7 +989,32 @@ def _render_carga_pool_facturas_supervisor() -> None:
             st.cache_data.clear()
         except Exception:
             pass
-        return cargadas
+        return {
+            "cargadas": cargadas,
+            "omitidas": omitidas,
+            "sync_ok": sync_ok,
+            "sync_err": sync_errs[0] if sync_errs else "",
+        }
+
+    def _construir_flash_pool(res: dict, origen: str = "") -> tuple[str, str]:
+        carg = int(res.get("cargadas", 0))
+        omit = res.get("omitidas") or []
+        s_ok = bool(res.get("sync_ok", True))
+        s_err = str(res.get("sync_err") or "")
+        pref = f"desde {origen} " if origen else ""
+        if carg == 0 and omit:
+            return (
+                "warning",
+                f"No se cargaron facturas nuevas: {len(omit)} duplicada(s) omitida(s) ({', '.join(omit[:8])}).",
+            )
+        partes = [f"{carg} factura(s) nueva(s) cargada(s) {pref}al pool en estado {est_pool} ({jor_pool})."]
+        if omit:
+            partes.append(f"Omitidas por duplicado ({len(omit)}): {', '.join(omit[:8])}.")
+        if not s_ok:
+            partes.append(f"Guardado local OK, pero falló sincronización con Google Sheets: {s_err}")
+            return ("warning", " ".join(partes))
+        partes.append("Sincronizado con Google Sheets.")
+        return ("warning" if omit else "success", " ".join(partes))
 
     if "sup_pool_flash" in st.session_state:
         _pf_tipo, _pf_msg = st.session_state.pop("sup_pool_flash")
@@ -1020,8 +1058,8 @@ def _render_carga_pool_facturas_supervisor() -> None:
             if not items_xl:
                 st.warning("Pega o escribe al menos un N.° de Factura.")
             else:
-                n_ok = _guardar_en_pool(items_xl)
-                st.session_state["sup_pool_flash"] = ("success", f"{n_ok} factura(s) cargada(s) al pool en estado {est_pool} ({jor_pool}).")
+                res_xl = _guardar_en_pool(items_xl)
+                st.session_state["sup_pool_flash"] = _construir_flash_pool(res_xl)
                 st.rerun()
 
     with tab_file:
@@ -1065,8 +1103,8 @@ def _render_carga_pool_facturas_supervisor() -> None:
                     if not items_f:
                         st.warning("No se encontraron numeros de factura validos en la columna seleccionada.")
                     else:
-                        n_f = _guardar_en_pool(items_f)
-                        st.session_state["sup_pool_flash"] = ("success", f"{n_f} factura(s) cargada(s) desde {up_excel.name} al pool ({est_pool} / {jor_pool}).")
+                        res_f = _guardar_en_pool(items_f)
+                        st.session_state["sup_pool_flash"] = _construir_flash_pool(res_f, origen=up_excel.name)
                         st.rerun()
             except Exception as exc:
                 st.error(f"No se pudo leer el archivo: {exc}")
@@ -1084,8 +1122,8 @@ def _render_carga_pool_facturas_supervisor() -> None:
             if not fac_ind.strip():
                 st.warning("Ingresa el N.° de Factura.")
             else:
-                _guardar_en_pool([(fac_ind.strip().upper(), float(val_ind))])
-                st.session_state["sup_pool_flash"] = ("success", f"Factura {fac_ind.strip().upper()} agregada al pool ({est_pool}).")
+                res_ind = _guardar_en_pool([(fac_ind.strip().upper(), float(val_ind))])
+                st.session_state["sup_pool_flash"] = _construir_flash_pool(res_ind)
                 st.rerun()
 
 

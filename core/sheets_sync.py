@@ -1212,6 +1212,30 @@ def registrar_gasto_domicilio_sheets(
     lug = (lugar_factura or "").strip()
     mp = (medio_pago or "Efectivo").strip()
 
+    # Evitar duplicados en reintentos rápidos (mismo gasto en los últimos 60s)
+    try:
+        conn_dup = get_connection()
+        dup_row = conn_dup.execute(
+            """SELECT fecha_hora FROM gastos_domicilios
+               WHERE fecha_dia = ? AND UPPER(COALESCE(jornada, '')) = UPPER(?)
+                 AND UPPER(COALESCE(domiciliario, '')) = UPPER(?)
+                 AND UPPER(TRIM(concepto)) = UPPER(?) AND ABS(COALESCE(valor, 0) - ?) < 0.01
+                 AND UPPER(COALESCE(lugar_factura, '')) = UPPER(?)
+                 AND UPPER(COALESCE(medio_pago, '')) = UPPER(?)
+               ORDER BY id DESC LIMIT 1""",
+            (ahora_dia, jornada, domi, conc, val, lug, mp),
+        ).fetchone()
+        conn_dup.close()
+        if dup_row and dup_row[0]:
+            try:
+                dt_prev = datetime.strptime(str(dup_row[0])[:19], "%Y-%m-%d %H:%M:%S")
+                if abs((datetime.now() - dt_prev).total_seconds()) < 60:
+                    return True, "Gasto ya registrado recientemente (duplicado evitado)."
+            except Exception:
+                pass
+    except Exception:
+        pass
+
     # Guardar respaldo local en SQLite
     try:
         conn = get_connection()
@@ -1228,7 +1252,7 @@ def registrar_gasto_domicilio_sheets(
 
     spreadsheet, err = get_spreadsheet_client()
     if err or spreadsheet is None:
-        return True, "Gasto guardado localmente (Sheets no disponible)."
+        return True, "Gasto guardado localmente (pendiente sincronizar con Google Sheets)."
 
     try:
         ws = _obtener_o_crear_hoja(spreadsheet, "Gastos_Domicilios", GASTOS_DOMICILIOS_HEADERS)

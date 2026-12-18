@@ -644,6 +644,13 @@ def marcar_pedido_entregado_ruta(
         nuevo_abono = float(valor_abonado or 0.0)
         nuevo_saldo = float(saldo_pendiente or 0.0)
 
+        ya_entregado_igual = (
+            str(ped["estado"] or "").upper() == "ENTREGADO"
+            and round(float(ped["valor_total"] or 0.0), 2) == round(nuevo_val_tot, 2)
+            and str(ped["metodo_pago"] or "").strip() == nuevo_mp
+            and round(float(ped["valor_abonado"] or 0.0), 2) == round(nuevo_abono, 2)
+        )
+
         cur.execute(
             """UPDATE pedidos
                SET estado = 'ENTREGADO',
@@ -657,18 +664,19 @@ def marcar_pedido_entregado_ruta(
                WHERE numero_factura = ?""",
             (ahora_str, hora_str, minutos, nuevo_val_tot, nuevo_mp, nuevo_abono, nuevo_saldo, numero_factura),
         )
-        cur.execute(
-            """INSERT INTO movimientos (fecha_hora, usuario, tipo_movimiento, sku, ubicacion, lote, cantidad, detalle)
-               VALUES (?, ?, 'ENTREGA_RUTA', ?, ?, 'RUTA', ?, ?)""",
-            (
-                ahora_str,
-                usuario_entrega or (ped["domiciliario"] or "Domiciliario"),
-                f"FAC:{numero_factura}",
-                ped["domiciliario"] or "RUTA",
-                int(ped["total_unidades"] or 0),
-                f"Entrega confirmada en ruta - {ped['cliente']}",
-            ),
-        )
+        if not ya_entregado_igual:
+            cur.execute(
+                """INSERT INTO movimientos (fecha_hora, usuario, tipo_movimiento, sku, ubicacion, lote, cantidad, detalle)
+                   VALUES (?, ?, 'ENTREGA_RUTA', ?, ?, 'RUTA', ?, ?)""",
+                (
+                    ahora_str,
+                    usuario_entrega or (ped["domiciliario"] or "Domiciliario"),
+                    f"FAC:{numero_factura}",
+                    ped["domiciliario"] or "RUTA",
+                    int(ped["total_unidades"] or 0),
+                    f"Entrega confirmada en ruta - {ped['cliente']}",
+                ),
+            )
         conn.commit()
         updated = cur.execute("SELECT * FROM pedidos WHERE numero_factura = ?", (numero_factura,)).fetchone()
         return True, f"Factura {numero_factura} marcada como ENTREGADA.", dict(updated) if updated else dict(ped)

@@ -1213,6 +1213,8 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
                 format="%.0f",
                 key=f"domi_reg_val_{fac_pick}",
             )
+            if float(val_reg) <= 0:
+                st.warning("⚠️ Esta factura tiene valor $0. Verifica el monto antes de confirmar.")
 
         medio_reg = st.selectbox(
             "Estado / Medio de Pago *",
@@ -1225,6 +1227,7 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
         medio_abono = "Efectivo"
         motivo_dev = ""
         obs_dev = ""
+        abono_excede_total = False
 
         if medio_reg == "Abono":
             ca1, ca2 = st.columns(2)
@@ -1243,8 +1246,12 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
                     ["Efectivo", "Nequi / Transf.", "Datáfono"],
                     key="domi_reg_abono_mp",
                 )
-            saldo_pend = max(0.0, float(val_reg) - float(valor_abono))
-            st.info(f"Saldo Pendiente calculado: **${saldo_pend:,.0f}** (Valor Total ${val_reg:,.0f} - Abonado ${valor_abono:,.0f})")
+            if float(valor_abono) > float(val_reg):
+                abono_excede_total = True
+                st.error(f"El valor abonado (${valor_abono:,.0f}) no puede ser mayor al Valor Total (${val_reg:,.0f}).")
+            else:
+                saldo_pend = max(0.0, float(val_reg) - float(valor_abono))
+                st.info(f"Saldo Pendiente calculado: **${saldo_pend:,.0f}** (Valor Total ${val_reg:,.0f} - Abonado ${valor_abono:,.0f})")
         elif medio_reg == "Devuelto / Novedad":
             cd1, cd2 = st.columns(2)
             with cd1:
@@ -1259,6 +1266,8 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
         if st.button("✅ Confirmar Registro", key="domi_btn_confirmar_reg", type="primary", use_container_width=True):
             if not fac_reg:
                 st.warning("Ingresa o selecciona un N.° de Factura.")
+            elif abono_excede_total:
+                st.error(f"Bloqueado: el abono (${valor_abono:,.0f}) supera el Valor Total (${val_reg:,.0f}). Corrige el monto.")
             else:
                 ahora_reg = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 conn_chk = get_connection()
@@ -1279,38 +1288,41 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
 
                 if medio_reg == "Devuelto / Novedad":
                     det_dev = f"{motivo_dev}" + (f" - {obs_dev.strip()}" if obs_dev.strip() else "")
-                    for fn_d in (
-                        lambda: registrar_devolucion_ruta(fac_reg, domi_activo, motivo_dev, obs_dev.strip()),
-                        lambda: registrar_novedad_ruta_db(
+                    ok_sync_dev = True
+                    msg_sync_dev = ""
+                    try:
+                        registrar_devolucion_ruta(fac_reg, domi_activo, motivo_dev, obs_dev.strip())
+                        registrar_novedad_ruta_db(
                             numero_factura=fac_reg, cliente=cli_sug, direccion="", telefono="",
                             domiciliario=domi_activo, jornada=jornada, tipo_novedad=motivo_dev,
                             detalle=obs_dev.strip(), minutos_transcurridos=0,
                             fecha_hora=ahora_reg, fecha_dia=ahora_reg[:10],
-                        ),
-                        lambda: sincronizar_novedad_a_sheets(
+                        )
+                        sincronizar_novedad_a_sheets(
                             domiciliario=domi_activo, jornada=jornada, numero_factura=fac_reg,
                             cliente=cli_sug, direccion="", telefono="", tipo_novedad=motivo_dev,
                             detalle=obs_dev.strip(), minutos_transcurridos=0,
                             fecha_hora=ahora_reg, fecha_dia=ahora_reg[:10],
-                        ),
-                        lambda: sincronizar_factura_a_sheets(
+                        )
+                        ok_sync_dev, msg_sync_dev = sincronizar_factura_a_sheets(
                             numero_factura=fac_reg, cliente=cli_sug, despacho=jornada,
                             domiciliario=domi_activo, total_unidades=1, valor_total=float(val_reg),
                             metodo_pago="Devuelto", estado="DEVUELTO", usuario=usuario_bitacora,
                             jornada=jornada, responsable=responsable_bitacora,
-                        ),
-                        lambda: registrar_bitacora_movimiento(
+                        )
+                        registrar_bitacora_movimiento(
                             factura=fac_reg, estacion="domiciliario", accion="DEVOLUCION_NOVEDAD_RUTA",
                             detalle=f"Jornada {jornada} | {det_dev}",
                             usuario=usuario_bitacora, nombre_responsable=responsable_bitacora,
-                        ),
-                    ):
-                        try:
-                            fn_d()
-                        except Exception:
-                            pass
+                        )
+                    except Exception as exc_dev:
+                        ok_sync_dev = False
+                        msg_sync_dev = str(exc_dev)
                     ScanEngine.play_feedback_sound("OK", enabled=sonido_activo)
-                    st.session_state["ruta_flash_msg"] = ("warning", f"Factura {fac_reg} registrada como DEVUELTO ({motivo_dev}).")
+                    msg_dev_ui = f"Factura {fac_reg} registrada como DEVUELTO ({motivo_dev})."
+                    if not ok_sync_dev:
+                        msg_dev_ui += f" Guardado local; pendiente sincronizar con Google Sheets: {msg_sync_dev}"
+                    st.session_state["ruta_flash_msg"] = ("warning", msg_dev_ui)
                     st.rerun()
                 else:
                     mp_final = f"Abono - {medio_abono}" if medio_reg == "Abono" else medio_reg
@@ -1325,8 +1337,10 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
                         saldo_pendiente=saldo_final,
                     )
                     if ok_e:
+                        ok_sync_ent = True
+                        msg_sync_ent = ""
                         try:
-                            sincronizar_factura_a_sheets(
+                            ok_sync_ent, msg_sync_ent = sincronizar_factura_a_sheets(
                                 numero_factura=fac_reg,
                                 cliente=(ped_u or {}).get("cliente", cli_sug),
                                 despacho=jornada,
@@ -1350,10 +1364,14 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
                                 usuario=usuario_bitacora,
                                 nombre_responsable=responsable_bitacora,
                             )
-                        except Exception:
-                            pass
+                        except Exception as exc_ent:
+                            ok_sync_ent = False
+                            msg_sync_ent = str(exc_ent)
                         ScanEngine.play_feedback_sound("OK", enabled=sonido_activo)
-                        st.session_state["ruta_flash_msg"] = ("success", f"Factura {fac_reg} registrada ({mp_final}).")
+                        if ok_sync_ent:
+                            st.session_state["ruta_flash_msg"] = ("success", f"Factura {fac_reg} registrada ({mp_final}) y sincronizada con Google Sheets.")
+                        else:
+                            st.session_state["ruta_flash_msg"] = ("warning", f"Factura {fac_reg} registrada localmente ({mp_final}), pero falló sincronización con Google Sheets: {msg_sync_ent}")
                         st.rerun()
                     else:
                         st.error(err_e)
@@ -1383,7 +1401,9 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
                 nombre_responsable=responsable_bitacora,
             )
             if ok_g:
-                st.session_state["ruta_flash_msg"] = ("success", msg_g)
+                msg_low = str(msg_g or "").lower()
+                tipo_g = "warning" if ("pendiente" in msg_low or "no disponible" in msg_low or "error" in msg_low or "duplicado" in msg_low) else "success"
+                st.session_state["ruta_flash_msg"] = (tipo_g, msg_g)
                 st.rerun()
             else:
                 st.error(msg_g)
@@ -1569,21 +1589,26 @@ def render_estacion_supervisor(usuario: str, jornada: str, sonido_activo: bool) 
             border-top-color: #10B981;
         }
         .nx-kpi-lbl {
-            font-size: 0.84rem;
+            font-size: 0.86rem;
             color: #1E293B;
             font-weight: 600;
             margin-bottom: 6px;
+            white-space: normal;
         }
         .nx-kpi-num {
-            font-size: 1.52rem;
+            font-size: clamp(1.1rem, 2.1vw, 1.52rem);
             color: #0F172A;
             font-weight: 700;
-            line-height: 1.15;
+            line-height: 1.2;
+            white-space: normal;
+            word-break: break-word;
+            overflow: visible;
         }
         .nx-kpi-note {
-            font-size: 0.8rem;
+            font-size: 0.82rem;
             color: #475569;
             margin-top: 6px;
+            white-space: normal;
         }
         .nx-sec-title {
             font-size: 0.98rem;

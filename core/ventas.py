@@ -191,7 +191,7 @@ def crear_factura_con_reserva(
             )
 
         conn.commit()
-        sincronizar_factura_a_sheets(
+        ok_sync, msg_sync = sincronizar_factura_a_sheets(
             numero_factura=num_fac,
             cliente=cliente_clean,
             despacho=despacho_val,
@@ -213,6 +213,8 @@ def crear_factura_con_reserva(
             usuario=usuario,
         )
         ScanEngine.log_event(usuario, "FACTURACION", num_fac, "FACTURA", "OK", f"Factura creada +{total_unidades} UND reservadas")
+        if not ok_sync:
+            return True, f"Factura {num_fac} creada localmente con reserva FEFO, pero pendiente sincronizar con Google Sheets: {msg_sync}"
         return True, f"✅ Factura {num_fac} creada exitosamente con reserva FEFO y asignada a {domi_clean} ({despacho_val})."
 
     except Exception as e:
@@ -393,7 +395,7 @@ def confirmar_verificacion_y_despacho(
             cantidad=pedido["total_unidades"],
             detalle=f"Despacho {pedido['cliente']} (${pedido['valor_total']:,.0f})",
         )
-        sincronizar_factura_a_sheets(
+        ok_sync, msg_sync = sincronizar_factura_a_sheets(
             numero_factura=num_fac,
             cliente=pedido["cliente"],
             despacho=pedido["oleada"] or "Despacho 1",
@@ -413,6 +415,8 @@ def confirmar_verificacion_y_despacho(
         )
 
         ScanEngine.log_event(operario_real, "VERIFICACION_EMPAQUE", num_fac, "FACTURA", "OK", "Despacho verificado, fotografiado y stock descontado")
+        if not ok_sync:
+            return True, f"Factura {num_fac} verificada localmente (EN RUTA), pero pendiente sincronizar con Google Sheets: {msg_sync}"
         return True, f"✅ Factura {num_fac} verificada por {operario_real}, fotografiada y descontada del stock. Estado: EN RUTA."
 
     except Exception as e:
