@@ -986,6 +986,10 @@ def _render_carga_pool_facturas_supervisor() -> None:
         finally:
             conn_p.close()
         try:
+            sheets_sync.leer_facturas_sheets.clear()
+        except Exception:
+            pass
+        try:
             st.cache_data.clear()
         except Exception:
             pass

@@ -945,6 +945,31 @@ def inicializar_estructura_sheets() -> Tuple[bool, str]:
         return False, f"Error inicializando estructura en Google Sheets: {str(e)}"
 
 
+@st.cache_data(ttl=20, show_spinner=False)
+def leer_facturas_sheets() -> List[Dict[str, Any]]:
+    """Lee la hoja Facturas desde Google Sheets con caché corta para el pool y supervisión."""
+    spreadsheet, err = get_spreadsheet_client()
+    if err or spreadsheet is None:
+        return []
+    try:
+        vals = spreadsheet.worksheet("Facturas").get_all_values()
+        if not vals or len(vals) < 2:
+            return []
+        headers = [str(h or "").strip() for h in vals[0]]
+        registros: List[Dict[str, Any]] = []
+        for row in vals[1:]:
+            if not any(str(c or "").strip() for c in row):
+                continue
+            item: Dict[str, Any] = {}
+            for idx, h in enumerate(headers):
+                if h:
+                    item[h] = row[idx] if idx < len(row) else ""
+            registros.append(item)
+        return registros
+    except Exception:
+        return []
+
+
 @st.cache_data(ttl=60, show_spinner=False)
 def leer_usuarios_sheets() -> List[Dict[str, Any]]:
     """Lee la pestaña Usuarios desde Google Sheets con caché de 60 segundos."""

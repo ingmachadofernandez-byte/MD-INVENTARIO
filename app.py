@@ -496,6 +496,10 @@ def _render_encabezado_estacion():
                 if nueva_key != est_key:
                     st.session_state["estacion_activa"] = nueva_key
                     st.session_state["nombre_estacion"] = CREDENCIALES_ESTACIONES[nueva_key]["nombre"]
+                    try:
+                        st.cache_data.clear()
+                    except Exception:
+                        pass
                     st.rerun()
 
 

@@ -54,6 +54,7 @@ from core.sheets_sync import (
     obtener_domiciliarios_activos_sheets,
     registrar_gasto_domicilio_sheets,
     leer_gastos_domicilios_sheets,
+    leer_facturas_sheets,
 )
 
 
@@ -1088,13 +1089,129 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
     )
 
     # 2. Registro simple de Factura, Valor, Abono y Medio de Pago
-    st.markdown("#### Registro de Entrega, Abono o Devolución")
-    en_ruta_df = pedidos_ruta[pedidos_ruta["estado"] == "EN_RUTA"]
-    opciones_fac = ["Escribir nueva factura..."] + [str(f).strip() for f in en_ruta_df["numero_factura"].tolist() if str(f).strip()]
-    mapa_en_ruta = {
-        str(r["numero_factura"]).strip(): r
-        for _, r in en_ruta_df.iterrows()
-    }
+    col_t_reg, col_btn_ref = st.columns([3, 1.3], vertical_alignment="bottom")
+    with col_t_reg:
+        st.markdown("#### Registro de Entrega, Abono o Devolución")
+    with col_btn_ref:
+        if st.button("🔄 Actualizar datos en vivo", key="domi_btn_refresh_live", use_container_width=True):
+            try:
+                leer_facturas_sheets.clear()
+            except Exception:
+                pass
+            try:
+                st.cache_data.clear()
+            except Exception:
+                pass
+            st.rerun()
+
+    def _limpiar_campo_str(val) -> str:
+        txt = str(val or "").strip()
+        if txt.upper() in ("", "NAN", "NONE", "NULL", "-"):
+            return ""
+        return txt
+
+    def _parse_monto_pool(val) -> float:
+        if isinstance(val, (int, float)):
+            return float(val)
+        txt = _limpiar_campo_str(val)
+        if not txt:
+            return 0.0
+        cleaned = re.sub(r"[^\d.,\-]", "", txt)
+        if "," in cleaned and "." in cleaned:
+            if cleaned.rfind(",") > cleaned.rfind("."):
+                cleaned = cleaned.replace(".", "").replace(",", ".")
+            else:
+                cleaned = cleaned.replace(",", "")
+        elif "," in cleaned:
+            parts = cleaned.split(",")
+            cleaned = cleaned.replace(",", ".") if len(parts[-1]) == 2 else cleaned.replace(",", "")
+        try:
+            return float(cleaned)
+        except Exception:
+            return 0.0
+
+    domi_aliases_up = {str(a).strip().upper() for a in domi_aliases if str(a).strip()}
+    jor_activa_up = str(jornada or "AM").strip().upper()
+
+    # Mapa combinado de SQLite local + Google Sheets (Facturas) para incluir POR_TOMAR del pool
+    mapa_pool: Dict[str, Dict[str, Any]] = {}
+    conn_pool = get_connection()
+    try:
+        rows_sql = pd.read_sql_query(
+            """SELECT numero_factura, COALESCE(cliente, '') AS cliente,
+                      COALESCE(estado, '') AS estado, COALESCE(jornada, 'AM') AS jornada,
+                      COALESCE(domiciliario, '') AS domiciliario,
+                      COALESCE(usuario_empaque, '') AS usuario_empaque,
+                      COALESCE(valor_total, 0.0) AS valor_total
+               FROM pedidos
+               WHERE date(fecha_creacion) = date('now', 'localtime')
+                  OR UPPER(TRIM(COALESCE(estado, ''))) IN ('POR_TOMAR', 'EN_RUTA')""",
+            conn_pool,
+        )
+        for _, r in rows_sql.iterrows():
+            fac_k = _limpiar_campo_str(r.get("numero_factura")).upper()
+            if not fac_k:
+                continue
+            mapa_pool[fac_k] = {
+                "numero_factura": fac_k,
+                "cliente": _limpiar_campo_str(r.get("cliente")) or "Cliente ruta",
+                "estado": _limpiar_campo_str(r.get("estado")).upper(),
+                "jornada": (_limpiar_campo_str(r.get("jornada")) or "AM").upper(),
+                "domiciliario": _limpiar_campo_str(r.get("domiciliario")).upper(),
+                "usuario_empaque": _limpiar_campo_str(r.get("usuario_empaque")).upper(),
+                "valor_total": float(r.get("valor_total") or 0.0),
+            }
+    finally:
+        conn_pool.close()
+
+    for r_sh in leer_facturas_sheets():
+        r_norm = {str(k).strip().lower(): v for k, v in (r_sh or {}).items()}
+        fac_k = _limpiar_campo_str(r_norm.get("factura") or r_norm.get("numero_factura")).upper()
+        if not fac_k:
+            continue
+        est_k = _limpiar_campo_str(r_norm.get("estado") or r_norm.get("estado_pedido")).upper().replace(" ", "_")
+        jor_k = (_limpiar_campo_str(r_norm.get("jornada")) or "AM").upper()
+        domi_k = _limpiar_campo_str(r_norm.get("domiciliario")).upper()
+        emp_k = _limpiar_campo_str(r_norm.get("usuario empaque") or r_norm.get("usuario_empaque")).upper()
+        cli_k = _limpiar_campo_str(r_norm.get("cliente")) or "Cliente ruta"
+        val_k = _parse_monto_pool(r_norm.get("valor") if "valor" in r_norm else r_norm.get("valor_total"))
+
+        prev_sql = mapa_pool.get(fac_k)
+        if prev_sql and prev_sql["estado"] in ("ENTREGADO", "DEVUELTO", "EN_RUTA"):
+            continue
+        mapa_pool[fac_k] = {
+            "numero_factura": fac_k,
+            "cliente": cli_k,
+            "estado": est_k,
+            "jornada": jor_k,
+            "domiciliario": domi_k,
+            "usuario_empaque": emp_k,
+            "valor_total": val_k,
+        }
+
+    opciones_pendientes: List[str] = []
+    mapa_en_ruta: Dict[str, Dict[str, Any]] = {}
+    for fac_k, info_p in mapa_pool.items():
+        est_p = info_p["estado"].strip().upper().replace(" ", "_")
+        jor_p = (info_p["jornada"] or "AM").strip().upper()
+        domi_p = info_p["domiciliario"].strip().upper()
+        emp_p = info_p["usuario_empaque"].strip().upper()
+        es_pool_libre = (
+            est_p == "POR_TOMAR"
+            and jor_p == jor_activa_up
+            and domi_p in ("", "POR ASIGNAR", "SIN ASIGNAR")
+            and emp_p == ""
+        )
+        es_asignada_domi = (
+            est_p in ("POR_TOMAR", "EN_RUTA")
+            and jor_p == jor_activa_up
+            and domi_p in domi_aliases_up
+        )
+        if es_pool_libre or es_asignada_domi:
+            opciones_pendientes.append(fac_k)
+            mapa_en_ruta[fac_k] = info_p
+
+    opciones_fac = ["Escribir nueva factura..."] + opciones_pendientes
 
     with st.container(border=True):
         c_sel1, c_sel2 = st.columns([1.4, 1])
@@ -1180,7 +1297,7 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
                 ahora_reg = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 conn_chk = get_connection()
                 try:
-                    ex = conn_chk.execute("SELECT 1 FROM pedidos WHERE numero_factura = ?", (fac_reg,)).fetchone()
+                    ex = conn_chk.execute("SELECT COALESCE(domiciliario, '') FROM pedidos WHERE numero_factura = ?", (fac_reg,)).fetchone()
                     if not ex:
                         conn_chk.execute(
                             """INSERT INTO pedidos (
@@ -1189,6 +1306,14 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
                                 total_unidades, valor_total, metodo_pago, hora_salida_ruta
                             ) VALUES (?, ?, '', '', 'EN_RUTA', ?, ?, ?, ?, ?, 1, ?, ?, ?)""",
                             (fac_reg, cli_sug, jornada, domi_activo, jornada, ahora_reg, usuario_bitacora, float(val_reg), medio_reg, ahora_reg),
+                        )
+                        conn_chk.commit()
+                    elif not str(ex[0] or "").strip():
+                        conn_chk.execute(
+                            """UPDATE pedidos
+                               SET domiciliario = ?, jornada = ?, hora_salida_ruta = COALESCE(hora_salida_ruta, ?)
+                               WHERE numero_factura = ?""",
+                            (domi_activo, jornada, ahora_reg, fac_reg),
                         )
                         conn_chk.commit()
                 finally:
@@ -1463,8 +1588,8 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
         f"• (=) Efectivo Neto a Entregar: ${efectivo_neto_entregar:,.0f}",
     ])
     destinatarios_cierre = {
-        "Norma (Entonación - 3209891038)": "573209891038",
         "Dulfai (3103667179)": "573103667179",
+        "Valentina (pendiente teléfono)": "",
         # TODO: Agregar teléfono de Valentina cuando esté disponible
     }
     destinatario_sel = st.selectbox(
@@ -1474,8 +1599,11 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
         key="domi_wa_destinatario_cierre",
     )
     telefono_destino = destinatarios_cierre[destinatario_sel]
-    wa_supervisor_url = f"https://wa.me/{telefono_destino}?text={urllib.parse.quote(mensaje_cierre)}"
-    st.link_button("📲 Enviar Cuadre al Supervisor por WhatsApp", url=wa_supervisor_url, use_container_width=True)
+    if telefono_destino:
+        wa_supervisor_url = f"https://wa.me/{telefono_destino}?text={urllib.parse.quote(mensaje_cierre)}"
+        st.link_button("📲 Enviar Cuadre al Supervisor por WhatsApp", url=wa_supervisor_url, use_container_width=True)
+    else:
+        st.warning("El teléfono de Valentina aún está pendiente por configurar. Selecciona a Dulfai para enviar el cuadre por WhatsApp.")
 
     st.divider()
     # 4. Carga rápida desde Excel (colapsada al final para priorizar operación en ruta)
