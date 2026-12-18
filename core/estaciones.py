@@ -1462,7 +1462,19 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
         f"• (-) Compras Externas Efectivo: ${total_gastos_efectivo:,.0f}",
         f"• (=) Efectivo Neto a Entregar: ${efectivo_neto_entregar:,.0f}",
     ])
-    wa_supervisor_url = f"https://wa.me/573209891038?text={urllib.parse.quote(mensaje_cierre)}"
+    destinatarios_cierre = {
+        "Norma (Entonación - 3209891038)": "573209891038",
+        "Dulfai (3103667179)": "573103667179",
+        # TODO: Agregar teléfono de Valentina cuando esté disponible
+    }
+    destinatario_sel = st.selectbox(
+        "Destinatario de WhatsApp para el cierre",
+        list(destinatarios_cierre.keys()),
+        index=0,
+        key="domi_wa_destinatario_cierre",
+    )
+    telefono_destino = destinatarios_cierre[destinatario_sel]
+    wa_supervisor_url = f"https://wa.me/{telefono_destino}?text={urllib.parse.quote(mensaje_cierre)}"
     st.link_button("📲 Enviar Cuadre al Supervisor por WhatsApp", url=wa_supervisor_url, use_container_width=True)
 
     st.divider()
