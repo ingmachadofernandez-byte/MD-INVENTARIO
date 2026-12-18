@@ -64,7 +64,13 @@ st.markdown(
             -webkit-user-select: text;
         }
 
-        /* Fondo corporativo claro y descansado */
+        /* Fondo corporativo claro y descansado + sin scroll horizontal en móvil */
+        html, body, .stApp, [data-testid="stAppViewContainer"], section.main {
+            background-color: #F4F7FA !important;
+            color: #0F172A !important;
+            overflow-x: hidden !important;
+            max-width: 100vw !important;
+        }
         .stApp, [data-testid="stAppViewContainer"], [data-testid="stHeader"] {
             background-color: #F4F7FA !important;
             color: #0F172A !important;
@@ -77,16 +83,28 @@ st.markdown(
         /* Centrado elegante y respiro visual en escritorio y móvil */
         .block-container {
             max-width: 1080px;
+            width: 100% !important;
             padding-top: 1.4rem;
             padding-bottom: 3rem;
             margin: 0 auto;
+            box-sizing: border-box;
         }
 
         @media (max-width: 768px) {
             .block-container {
-                padding-top: 0.9rem;
-                padding-left: 0.85rem;
-                padding-right: 0.85rem;
+                padding-top: 0.75rem;
+                padding-left: 0.7rem !important;
+                padding-right: 0.7rem !important;
+            }
+            div[data-testid="stVerticalBlockBorderWrapper"] {
+                padding: 14px 12px !important;
+            }
+            div[data-testid="stHorizontalBlock"] {
+                gap: 0.65rem !important;
+            }
+            div[data-testid="stDataFrame"], .stDataFrame {
+                max-width: 100% !important;
+                overflow-x: auto !important;
             }
         }
 
@@ -131,15 +149,17 @@ st.markdown(
             line-height: 1.2;
         }
 
-        /* Botones amplios y legibles para uso en ruta */
+        /* Botones amplios (>= 48px) y legibles para uso táctil en Android */
         .stButton > button,
         div[data-testid="stFormSubmitButton"] > button,
         div[data-testid="stDownloadButton"] > button,
         div[data-testid="stLinkButton"] > a {
-            min-height: 44px;
-            font-size: 0.98rem !important;
-            border-radius: 9px;
+            min-height: 48px !important;
+            font-size: 1rem !important;
+            border-radius: 10px;
             font-weight: 600;
+            padding-top: 0.65rem !important;
+            padding-bottom: 0.65rem !important;
         }
         .stButton > button[kind="primary"],
         div[data-testid="stFormSubmitButton"] > button[kind="primary"] {
@@ -423,13 +443,29 @@ def _render_encabezado_estacion():
             )
 
         with col_logout:
-            col_snd, col_btn_out = st.columns([1, 1], vertical_alignment="center")
+            col_snd, col_btn_out = st.columns([1, 1.3], gap="medium", vertical_alignment="center")
             with col_snd:
-                sonido = st.toggle("🔔", value=st.session_state.get("sonido_activo", True), help="Activar beeps sonoros")
+                st.markdown("<div style='padding: 4px 2px;'>", unsafe_allow_html=True)
+                sonido = st.toggle("🔔", value=st.session_state.get("sonido_activo", True), help="Activar beeps sonoros", key="hdr_toggle_sonido")
                 st.session_state["sonido_activo"] = sonido
+                st.markdown("</div>", unsafe_allow_html=True)
             with col_btn_out:
-                if st.button("🚪 Salir", help="Cerrar sesión operativa", use_container_width=True):
+                if st.button("🚪 Salir", help="Cerrar sesión operativa", use_container_width=True, key="hdr_btn_salir"):
+                    st.session_state["confirmar_salir_app"] = True
+                    st.rerun()
+
+    if st.session_state.get("confirmar_salir_app"):
+        with st.container(border=True):
+            st.warning("¿Seguro que deseas cerrar tu sesión operativa?")
+            cs1, cs2 = st.columns(2, gap="medium")
+            with cs1:
+                if st.button("✅ Sí, cerrar sesión", type="primary", use_container_width=True, key="hdr_btn_salir_si"):
+                    st.session_state.pop("confirmar_salir_app", None)
                     cerrar_sesion()
+                    st.rerun()
+            with cs2:
+                if st.button("↩️ Cancelar", use_container_width=True, key="hdr_btn_salir_no"):
+                    st.session_state.pop("confirmar_salir_app", None)
                     st.rerun()
 
     # Evitar duplicar el tablero cuando ya se está en SUPERVISION_GENERAL

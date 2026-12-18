@@ -995,7 +995,7 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
     import urllib.parse
 
     st.markdown("### 🛵 Ruta Domiciliarios · Control Contable y Cuadre de Caja")
-    st.caption("Carga rápida desde Excel, registro de entregas/abonos, compras externas y cuadre de caja final.")
+    st.caption("Registro de entregas/abonos, compras externas, cuadre de caja final y carga opcional desde Excel.")
 
     domis_disponibles = obtener_domiciliarios_activos_sheets()
     modulo_activo = str(st.session_state.get("modulo_activo") or "").strip().lower()
@@ -1033,98 +1033,6 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
             st.warning(_f_txt)
         else:
             st.error(_f_txt)
-
-    # 1. Carga rápida desde Excel (N.° de Factura y Valor opcional)
-    with st.expander("📥 Cargar Facturas desde Excel (N.° de Factura y Valor opcional)", expanded=False):
-        st.caption("Pega desde Excel una factura por línea (ej: `FE 28054`) o pares `Factura` + `Valor` separados por tabulación, coma o espacio.")
-        texto_excel = st.text_area(
-            "Pegar facturas desde Excel",
-            placeholder="FE 28054\t145000\nFE 28055\t89000\nFE 28056",
-            height=110,
-            key="domi_excel_paste",
-        )
-        if st.button("📥 Cargar Facturas a Ruta", key="domi_btn_cargar_excel", use_container_width=True):
-            lineas = [ln.strip() for ln in (texto_excel or "").splitlines() if ln.strip()]
-            if not lineas:
-                st.warning("Pega al menos una línea con el N.° de Factura.")
-            else:
-                ahora_xl = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                cargadas = 0
-                conn_xl = get_connection()
-                try:
-                    for ln in lineas:
-                        partes = re.split(r"[\t,;]+|\s{2,}", ln)
-                        if len(partes) == 1 and " " in ln:
-                            tokens = ln.rsplit(" ", 1)
-                            num_cand = re.sub(r"[^\d.]", "", tokens[1])
-                            if num_cand and len(num_cand) >= 3:
-                                partes = tokens
-                        fac_xl = str(partes[0]).strip().upper()
-                        if not fac_xl:
-                            continue
-                        val_xl = 0.0
-                        if len(partes) > 1:
-                            val_clean = re.sub(r"[^\d.]", "", str(partes[1]).replace(",", ""))
-                            try:
-                                val_xl = float(val_clean) if val_clean else 0.0
-                            except Exception:
-                                val_xl = 0.0
-
-                        existe = conn_xl.execute("SELECT 1 FROM pedidos WHERE numero_factura = ?", (fac_xl,)).fetchone()
-                        if existe:
-                            if val_xl > 0:
-                                conn_xl.execute(
-                                    "UPDATE pedidos SET estado = 'EN_RUTA', domiciliario = ?, jornada = ?, valor_total = ?, hora_salida_ruta = COALESCE(hora_salida_ruta, ?) WHERE numero_factura = ?",
-                                    (domi_activo, jornada, val_xl, ahora_xl, fac_xl),
-                                )
-                            else:
-                                conn_xl.execute(
-                                    "UPDATE pedidos SET estado = 'EN_RUTA', domiciliario = ?, jornada = ?, hora_salida_ruta = COALESCE(hora_salida_ruta, ?) WHERE numero_factura = ?",
-                                    (domi_activo, jornada, ahora_xl, fac_xl),
-                                )
-                        else:
-                            conn_xl.execute(
-                                """INSERT INTO pedidos (
-                                    numero_factura, cliente, direccion, telefono, estado, oleada,
-                                    domiciliario, jornada, fecha_creacion, usuario_creacion,
-                                    total_unidades, valor_total, metodo_pago, hora_salida_ruta
-                                ) VALUES (?, 'Cliente ruta', '', '', 'EN_RUTA', ?, ?, ?, ?, ?, 1, ?, 'Efectivo', ?)""",
-                                (fac_xl, jornada, domi_activo, jornada, ahora_xl, usuario_bitacora, val_xl, ahora_xl),
-                            )
-                        try:
-                            sincronizar_factura_a_sheets(
-                                numero_factura=fac_xl,
-                                cliente="Cliente ruta",
-                                despacho=jornada,
-                                domiciliario=domi_activo,
-                                total_unidades=1,
-                                valor_total=val_xl,
-                                metodo_pago="Efectivo",
-                                estado="EN_RUTA",
-                                usuario=usuario_bitacora,
-                                jornada=jornada,
-                                responsable=responsable_bitacora,
-                            )
-                            registrar_bitacora_movimiento(
-                                factura=fac_xl,
-                                estacion="domiciliario",
-                                accion="CARGA_EXCEL_RUTA",
-                                detalle=f"Jornada {jornada} | Cargada en ruta (${val_xl:,.0f})",
-                                usuario=usuario_bitacora,
-                                nombre_responsable=responsable_bitacora,
-                            )
-                        except Exception:
-                            pass
-                        cargadas += 1
-                    conn_xl.commit()
-                finally:
-                    conn_xl.close()
-                try:
-                    st.cache_data.clear()
-                except Exception:
-                    pass
-                st.session_state["ruta_flash_msg"] = ("success", f"{cargadas} factura(s) cargada(s) a EN_RUTA para {domi_activo}.")
-                st.rerun()
 
     # Consultar pedidos del domiciliario en SQLite
     conn = get_connection()
@@ -1556,6 +1464,99 @@ def render_estacion_ruta(usuario: str, jornada: str, sonido_activo: bool) -> Non
     ])
     wa_supervisor_url = f"https://wa.me/573209891038?text={urllib.parse.quote(mensaje_cierre)}"
     st.link_button("📲 Enviar Cuadre al Supervisor por WhatsApp", url=wa_supervisor_url, use_container_width=True)
+
+    st.divider()
+    # 4. Carga rápida desde Excel (colapsada al final para priorizar operación en ruta)
+    with st.expander("📥 Cargar Facturas desde Excel (N.° de Factura y Valor opcional)", expanded=False):
+        st.caption("Pega desde Excel una factura por línea (ej: `FE 28054`) o pares `Factura` + `Valor` separados por tabulación, coma o espacio.")
+        texto_excel = st.text_area(
+            "Pegar facturas desde Excel",
+            placeholder="FE 28054\t145000\nFE 28055\t89000\nFE 28056",
+            height=110,
+            key="domi_excel_paste",
+        )
+        if st.button("📥 Cargar Facturas a Ruta", key="domi_btn_cargar_excel", use_container_width=True):
+            lineas = [ln.strip() for ln in (texto_excel or "").splitlines() if ln.strip()]
+            if not lineas:
+                st.warning("Pega al menos una línea con el N.° de Factura.")
+            else:
+                ahora_xl = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                cargadas = 0
+                conn_xl = get_connection()
+                try:
+                    for ln in lineas:
+                        partes = re.split(r"[\t,;]+|\s{2,}", ln)
+                        if len(partes) == 1 and " " in ln:
+                            tokens = ln.rsplit(" ", 1)
+                            num_cand = re.sub(r"[^\d.]", "", tokens[1])
+                            if num_cand and len(num_cand) >= 3:
+                                partes = tokens
+                        fac_xl = str(partes[0]).strip().upper()
+                        if not fac_xl:
+                            continue
+                        val_xl = 0.0
+                        if len(partes) > 1:
+                            val_clean = re.sub(r"[^\d.]", "", str(partes[1]).replace(",", ""))
+                            try:
+                                val_xl = float(val_clean) if val_clean else 0.0
+                            except Exception:
+                                val_xl = 0.0
+
+                        existe = conn_xl.execute("SELECT 1 FROM pedidos WHERE numero_factura = ?", (fac_xl,)).fetchone()
+                        if existe:
+                            if val_xl > 0:
+                                conn_xl.execute(
+                                    "UPDATE pedidos SET estado = 'EN_RUTA', domiciliario = ?, jornada = ?, valor_total = ?, hora_salida_ruta = COALESCE(hora_salida_ruta, ?) WHERE numero_factura = ?",
+                                    (domi_activo, jornada, val_xl, ahora_xl, fac_xl),
+                                )
+                            else:
+                                conn_xl.execute(
+                                    "UPDATE pedidos SET estado = 'EN_RUTA', domiciliario = ?, jornada = ?, hora_salida_ruta = COALESCE(hora_salida_ruta, ?) WHERE numero_factura = ?",
+                                    (domi_activo, jornada, ahora_xl, fac_xl),
+                                )
+                        else:
+                            conn_xl.execute(
+                                """INSERT INTO pedidos (
+                                    numero_factura, cliente, direccion, telefono, estado, oleada,
+                                    domiciliario, jornada, fecha_creacion, usuario_creacion,
+                                    total_unidades, valor_total, metodo_pago, hora_salida_ruta
+                                ) VALUES (?, 'Cliente ruta', '', '', 'EN_RUTA', ?, ?, ?, ?, ?, 1, ?, 'Efectivo', ?)""",
+                                (fac_xl, jornada, domi_activo, jornada, ahora_xl, usuario_bitacora, val_xl, ahora_xl),
+                            )
+                        try:
+                            sincronizar_factura_a_sheets(
+                                numero_factura=fac_xl,
+                                cliente="Cliente ruta",
+                                despacho=jornada,
+                                domiciliario=domi_activo,
+                                total_unidades=1,
+                                valor_total=val_xl,
+                                metodo_pago="Efectivo",
+                                estado="EN_RUTA",
+                                usuario=usuario_bitacora,
+                                jornada=jornada,
+                                responsable=responsable_bitacora,
+                            )
+                            registrar_bitacora_movimiento(
+                                factura=fac_xl,
+                                estacion="domiciliario",
+                                accion="CARGA_EXCEL_RUTA",
+                                detalle=f"Jornada {jornada} | Cargada en ruta (${val_xl:,.0f})",
+                                usuario=usuario_bitacora,
+                                nombre_responsable=responsable_bitacora,
+                            )
+                        except Exception:
+                            pass
+                        cargadas += 1
+                    conn_xl.commit()
+                finally:
+                    conn_xl.close()
+                try:
+                    st.cache_data.clear()
+                except Exception:
+                    pass
+                st.session_state["ruta_flash_msg"] = ("success", f"{cargadas} factura(s) cargada(s) a EN_RUTA para {domi_activo}.")
+                st.rerun()
 
 
 render_estacion_domiciliario = render_estacion_ruta
