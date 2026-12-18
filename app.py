@@ -1,5 +1,4 @@
 from __future__ import annotations
-from core.supervisor_dashboard import render_tablero_supervisor
 
 from pathlib import Path
 import streamlit as st
@@ -20,6 +19,7 @@ from core.auth import (
     modulo_a_estacion_key,
     estacion_a_modulo_key,
 )
+from core.supervisor_dashboard import render_tablero_supervisor
 from core.estaciones import (
     render_estacion_1_facturacion,
     render_estacion_2_picking,

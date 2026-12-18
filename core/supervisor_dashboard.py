@@ -4,7 +4,7 @@ from pathlib import Path
 import altair as alt
 import pandas as pd
 import streamlit as st
-from core import sheets_sync
+import core.sheets_sync as sheets_sync
 
 
 def _cargar_inventario_df():
